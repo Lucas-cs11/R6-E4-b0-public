@@ -20,6 +20,8 @@ PARENTS = ROOT / 'runs/v15_preparation/planned_shards.json'
 FIRST = ROOT / 'runs/full_b0_first_wave_v2/first_wave.json'
 REPOSITORY = 'Lucas-cs11/R6-E4-b0-public'
 UNIT_SECONDS = 60
+PROFILE_SHA = 'f67502aece6d291f4b8425e17d4b46c315075608bf681bcc2a2df1075d7ff97e'
+PROFILE_WALL_SECONDS = 2700
 
 
 def validate_lease(raw, rows, lease, *, parent, commit, now):
@@ -68,9 +70,24 @@ def run(roster_path, lease_path, out, lock):
             or os.getenv('GITHUB_REPOSITORY') != REPOSITORY or sys.platform != 'linux'):
         raise ValueError('first attempt on the approved GitHub Actions Linux repository required')
     raw = roster_path.read_bytes()
-    rows, lease = json.loads(raw), json.loads(lease_path.read_bytes())
-    ids, deadline = validate_lease(raw, rows, lease, parent=os.environ['B0_PARENT'],
-                                   commit=os.environ['GITHUB_SHA'], now=datetime.now(timezone.utc))
+    profile = os.getenv('B0_PARENT') == 'profile-v20'
+    lease = json.loads(lease_path.read_bytes())
+    if profile:
+        if sha256(raw).hexdigest() != PROFILE_SHA:
+            raise ValueError('wrong frozen profiling roster')
+        if (lease.get('approval') != '2026-12-08 user: 批准通过'
+                or lease.get('roster_sha256') != PROFILE_SHA
+                or lease.get('source_commit') != os.environ['GITHUB_SHA']):
+            raise ValueError('profiling approval does not match roster and source')
+        rows = [row for case in json.loads(raw)['cases'] for row in case['rows']]
+        ids = [row['task']['task_id'] for row in rows]
+        if len(ids) != 20 or len(set(ids)) != 20:
+            raise ValueError('invalid profiling count')
+        deadline = time.time() + PROFILE_WALL_SECONDS
+    else:
+        rows = json.loads(raw)
+        ids, deadline = validate_lease(raw, rows, lease, parent=os.environ['B0_PARENT'],
+                                       commit=os.environ['GITHUB_SHA'], now=datetime.now(timezone.utc))
     started = time.monotonic()
     resource.setrlimit(resource.RLIMIT_CPU, (UNIT_SECONDS, UNIT_SECONDS))
     out.mkdir(exist_ok=False)
@@ -83,17 +100,21 @@ def run(roster_path, lease_path, out, lock):
     def save():
         write(out / 'batch_state.json', {'records': records, 'unexecuted': ids[len(records):],
               'in_flight': in_flight, 'halted': halted, 'total_wall_seconds': time.monotonic() - started,
-              'coordinator_cpu_seconds': time.process_time(), 'formal_units': 0})
+              'coordinator_cpu_seconds': time.process_time(), 'formal_units': 0, 'profile_only': profile})
 
     save()
     try:
-        verify_roster(runner.ASSETS, PARENTS, FIRST, rows)
+        if profile:
+            os.environ['RMT_B0_PROFILE_PHASES'] = '1'
+        else:
+            verify_roster(runner.ASSETS, PARENTS, FIRST, rows)
         runner.configure_v13()
+        os.environ['RMT_B0_TRACE_TIMEOUT'] = '1'
         if runner.hardware_bytes() < 6 << 30:
             raise ValueError('insufficient runner memory')
         scope = RMTScope(runner.ASSETS, ids)
         write(out / 'identity.json', runner.source_identity() | {
-              'formal_units': 0, 'mode': 'full-domain B0 candidate tranche',
+              'formal_units': 0, 'mode': 'v20 profiling only' if profile else 'full-domain B0 candidate tranche',
               'init_wall_seconds': time.monotonic() - started,
               'init_cpu_seconds': time.process_time(), 'wave_sha256': lease['roster_sha256'],
               'parent_shard': lease['parent_shard'], 'lease_id': lease['lease_id']})
@@ -117,8 +138,12 @@ def run(roster_path, lease_path, out, lock):
             if record['status'] == 'RETURNED':
                 result = json.loads((unit / 'subject.json').read_bytes())['result']
                 if result['math_verdict'] in (0, 1):
+                    audit_start, audit_cpu = time.monotonic(), time.process_time()
                     evidence = audit_verdict(unit, task)
-                    write(unit / 'independent_status.json', evidence)
+                    write(unit / 'independent_status.json', evidence | {
+                        'audit_wall_seconds': time.monotonic() - audit_start,
+                        'audit_cpu_seconds': time.process_time() - audit_cpu,
+                    })
                     if not evidence['verified']:
                         halted = 'INDEPENDENT_CERTIFICATE_FAILED'
                 cross = result.get('cross_engine', {})

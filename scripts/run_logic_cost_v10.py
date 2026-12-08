@@ -93,6 +93,11 @@ def run_one(unit, lock_fd, deadline, scope=None):
     if sys.platform == 'linux':
         resource.setrlimit(resource.RLIMIT_AS, (rss_limit, rss_limit))
     start, cpu = time.monotonic(), time.process_time()
+    profile_save = None
+    if os.environ.get('RMT_B0_PROFILE_PHASES') == '1':
+        from scripts.b0_profile_phases import install
+
+        profile_save = install(unit)
     checkpoint = {'graph_out':unit/'graph.checkpoint','pairs':unit/'pairs'}
     if record['task']['method_id'].startswith('S1'):
         checkpoint['sync_out'] = unit/'sync.checkpoint'
@@ -107,7 +112,19 @@ def run_one(unit, lock_fd, deadline, scope=None):
             write(unit/'request.json',request)
             write(unit/'boundary_certificate.json',proof)
 
-        run = scope.run(task_id, checkpoint=checkpoint, record_input=save_input, tier=record.get('tier','B0'))
+        if os.environ.get('RMT_B0_TRACE_TIMEOUT') == '1':
+            import faulthandler
+
+            with (unit / 'worker_stacks.log').open('wb') as trace:
+                faulthandler.dump_traceback_later(15, repeat=True, file=trace)
+                try:
+                    run = scope.run(task_id, checkpoint=checkpoint, record_input=save_input,
+                                    tier=record.get('tier', 'B0'))
+                finally:
+                    faulthandler.cancel_dump_traceback_later()
+        else:
+            run = scope.run(task_id, checkpoint=checkpoint, record_input=save_input,
+                            tier=record.get('tier', 'B0'))
         request, result = run['request'], run['result']
         write(unit/'phase_resources.json', run['timings'] | {'scope_index_wall_seconds':0})
     else:
@@ -119,9 +136,15 @@ def run_one(unit, lock_fd, deadline, scope=None):
         write(unit/'request.json',request)
         result = verify(request,checkpoint=checkpoint)
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    serialization_start = time.monotonic()
     write(unit/'subject.json', {'result':result,'request_sha256':digest(request),
                                 'wall_seconds':time.monotonic()-start,'cpu_seconds':time.process_time()-cpu,
                                 'peak_rss_bytes':peak if sys.platform == 'darwin' else 1024*peak})
+    if profile_save is not None:
+        write(unit / 'serialization_timing.json', {
+            'subject_write_wall_seconds': time.monotonic() - serialization_start,
+        })
+        profile_save(force=True)
 
 
 def rss_readings(processes):
