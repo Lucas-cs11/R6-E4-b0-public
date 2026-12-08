@@ -1,0 +1,55 @@
+name: RMT independently reviewed B0 first wave
+on:
+  workflow_dispatch:
+    inputs:
+      review_json:
+        description: Research-owner approval receipt bound to the execution commit
+        required: true
+        type: string
+      review_sha256:
+        description: SHA-256 of the external review document
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: rmt-b0-campaign
+  cancel-in-progress: false
+jobs:
+  first-wave:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      REVIEW_JSON: ${{ inputs.review_json }}
+      REVIEW_SHA256: ${{ inputs.review_sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify the separately delivered external review and frozen input archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$REVIEW_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          mkdir -p "$RUNNER_TEMP/b0-first-wave"
+          printf "%s" "$REVIEW_JSON" > "$RUNNER_TEMP/b0-first-wave/review.json"
+          printf '%s  %s\n' "$REVIEW_SHA256" "$RUNNER_TEMP/b0-first-wave/review.json" | sha256sum -c -
+          sha256sum -c contracts/hosted_inputs/rmt_v13.tar.sha256
+          hash=$(python3 -c 'import json; print(json.load(open("runs/full_b0_first_wave_v2/model_transfer.json"))["transfer_sha256"])')
+          printf '%s  %s\n' "$hash" runs/full_b0_first_wave_v2/models.tar.gz | sha256sum -c -
+          tar -xzf contracts/hosted_inputs/rmt_v13.tar.gz
+          tar -xzf runs/full_b0_first_wave_v2/models.tar.gz
+      - name: Run only the authorized first cohort
+        shell: bash
+        run: |
+          set -o pipefail
+          out="$RUNNER_TEMP/b0-first-wave"
+          python3 -B -m scripts.run_b0_first_wave_hosted "$out/review.json" "$out/results" 2>&1 | tee "$out/job.log"
+      - name: Preserve original evidence and stop receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rmt-b0-first-wave-${{ github.run_id }}
+          path: ${{ runner.temp }}/b0-first-wave/
+          retention-days: 30

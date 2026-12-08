@@ -1,0 +1,60 @@
+"""Local TCSCG graph checkpoints; synchronization and verdicts are separate."""
+from dataclasses import asdict
+from fractions import Fraction
+from hashlib import sha256
+import json
+from pathlib import Path
+
+from .state_classes import StateClass, Zone
+from .tcscg import Edge, Node, TCSCG, _marks
+
+
+def encode(value):
+    return json.dumps(value, default=str, sort_keys=True, separators=(',', ':')).encode()
+
+
+def binding(net, horizon, L, marks, ablation):
+    sources = Path(__file__).resolve().parent
+    return {'net': asdict(net), 'horizon': str(Fraction(horizon)), 'L': L,
+            'completions': sorted(marks), 'ablation': ablation,
+            'source': {name: sha256((sources/name).read_bytes()).hexdigest()
+                       for name in ('tcscg.py','state_classes.py','tcscg_disk.py')}}
+
+
+def save(path, graph):
+    net, horizon, L, marks, ablation = graph.resume_binding
+    data = asdict(graph)
+    data.pop('resume_binding')
+    payload = encode({'schema':'E4_TCSCG_GRAPH_V1', 'binding':binding(net,horizon,L,marks,ablation),
+                      'graph':data})
+    temporary = path.with_suffix('.tmp')
+    temporary.write_bytes(sha256(payload).hexdigest().encode() + b'\n' + payload)
+    temporary.replace(path)
+
+
+def zone(raw):
+    return Zone(tuple(raw['clocks']), tuple(tuple(Fraction(v) if v is not None else None
+                                                   for v in row) for row in raw['matrix']))
+
+
+def marking(raw):
+    return tuple(map(tuple,raw))
+
+
+def load(path, *, net, horizon, L, completion_markings, ablation=None):
+    signature, payload = path.read_bytes().split(b'\n',1)
+    if signature != sha256(payload).hexdigest().encode():
+        raise ValueError('checkpoint bytes differ')
+    data = json.loads(payload)
+    marks = _marks(completion_markings)
+    if data['schema'] != 'E4_TCSCG_GRAPH_V1' or encode(data['binding']) != encode(binding(net,horizon,L,marks,ablation)):
+        raise ValueError('checkpoint belongs to a different source, model or observation bound')
+    g = data['graph']
+    nodes = tuple(Node(marking(n['marking']),zone(n['zone']),tuple(map(tuple,n['histories'])),n['complete'])
+                  for n in g['nodes'])
+    frontier = tuple(StateClass(marking(n['marking']),zone(n['zone']),tuple(n['history']),tuple(n['word']),n['faulty'])
+                     for n in g['cutoff_successors'])
+    return TCSCG(nodes, tuple(Edge(**edge) for edge in g['edges']), g['initial'], tuple(g['completions']),
+                 tuple(map(tuple,g['cutoffs'])),g['word_pruned'],g['complete'],
+                 tuple((tuple(h),i) for h,i in g['history_index']),frontier,
+                 (net,Fraction(horizon),L,frozenset(marks),ablation),tuple(g['resume_budget']))

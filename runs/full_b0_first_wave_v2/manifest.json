@@ -1,0 +1,24 @@
+{
+  "cohort_cpu_core_hours": [
+    180,
+    600
+  ],
+  "cohort_wall_clock_hours": 120,
+  "configurations": 20,
+  "dispatch_authorized": false,
+  "distinct_model_contents": 20,
+  "parent_manifest_sha256": "255fa845b78b041ae182419960a8b714bccd1995a1d48259fb731e9a07780989",
+  "roster_sha256": "9bbe2f0b825970eaf86f9d3cdb7e8bdf340bcab19b4df3c30900d65329e4847d",
+  "scope": "first actual full-domain candidate units",
+  "search_caps": {
+    "max_configurations": 180,
+    "max_depth": 30,
+    "max_pairs": 100,
+    "max_paths": 500,
+    "max_states": 150
+  },
+  "selection": "strata in listed order; smallest frozen IDs using distinct original model contents; four methods per configuration",
+  "task_cpu_seconds": 60,
+  "task_wall_seconds": 60,
+  "tasks": 80
+}

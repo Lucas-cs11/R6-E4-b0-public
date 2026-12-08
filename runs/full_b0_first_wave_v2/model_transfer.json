@@ -1,0 +1,6 @@
+{
+  "models": 20,
+  "transfer_sha256": "b77eae5d7d3b35be5fa07553e7977de60c70b90389f38e6a2e15b0b9fffc8fe5",
+  "supersedes_unexecuted_first_wave_v1": true,
+  "requires_pinned_full_indexes_from_existing_input_archive": true
+}
