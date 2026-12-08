@@ -1,0 +1,146 @@
+"""Run a leased, immutable tranche on one GitHub-hosted runner."""
+from datetime import datetime, timezone
+import fcntl
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import resource
+import sys
+import time
+
+from implementations.logic.rmt_scope import RMTScope
+from scripts import run_logic_cost_v10 as runner
+from scripts.audit_b0_verdict import audit_verdict
+from scripts.b0_frozen_shards import verify_roster
+from scripts.plan_b0_stage import B0
+from scripts.review_probability_matrix_v7 import LOCK, ROOT, THREADS, digest, write
+
+PARENTS = ROOT / 'runs/v15_preparation/planned_shards.json'
+FIRST = ROOT / 'runs/full_b0_first_wave_v2/first_wave.json'
+REPOSITORY = 'Lucas-cs11/R6-E4-b0-public'
+UNIT_SECONDS = 60
+
+
+def validate_lease(raw, rows, lease, *, parent, commit, now):
+    """Validate the coordinator receipt before allocating any hosted resources."""
+    ids = [row['task']['task_id'] for row in rows]
+    deadline = datetime.fromisoformat(lease['campaign_deadline'].replace('Z', '+00:00'))
+    coordinator_cap = lease['coordinator_cpu_seconds']
+    if (not ids or len(ids) != len(set(ids)) or lease['task_ids'] != ids
+            or not lease['lease_id'] or lease['parent_shard'] != parent
+            or any(row['parent_shard'] != parent for row in rows)
+            or lease['roster_sha256'] != sha256(raw).hexdigest()
+            or lease['source_commit'] != commit or lease['search_caps'] != B0
+            or lease['task_cpu_seconds'] != UNIT_SECONDS or lease['task_wall_seconds'] != UNIT_SECONDS
+            or coordinator_cap != UNIT_SECONDS
+            or lease['reserved_cpu_seconds'] != UNIT_SECONDS * len(ids) + coordinator_cap
+            or deadline <= now):
+        raise ValueError('lease does not authorize this immutable tranche')
+    return ids, deadline.timestamp()
+
+
+def monitor(unit, task, lock, scope, deadline):
+    start = time.monotonic()
+    worker = runner.start_scoped_worker(unit, lock.fileno(), start + UNIT_SECONDS, scope)
+    peak = 0
+    cap = runner.LIMITS['rss_mib'] << 20
+    try:
+        while True:
+            completed = runner.reap(worker)
+            peak = max(peak, runner.rss_readings([worker]).get(worker.pid, 0))
+            reason = ('CAMPAIGN_DEADLINE' if time.time() >= deadline else
+                      'TASK_WALL_TIMEOUT' if time.monotonic() >= start + UNIT_SECONDS else
+                      'RSS_LIMIT' if peak > cap else
+                      'DISK_RESERVE' if runner.shutil.disk_usage(unit).free <= runner.DISK_RESERVE else None)
+            if completed is not None or reason is not None:
+                if completed is not None and completed[0] == 0:
+                    reason = None
+                return runner.finish(worker, task, unit, start, peak, completed, reason)
+            time.sleep(.10)
+    finally:
+        if not hasattr(worker, 'returncode'):
+            runner.finish(worker, task, unit, start, peak, None, 'COORDINATOR_INTERRUPTED')
+
+
+def run(roster_path, lease_path, out, lock):
+    if (os.getenv('GITHUB_ACTIONS') != 'true' or os.getenv('GITHUB_RUN_ATTEMPT') != '1'
+            or os.getenv('GITHUB_REPOSITORY') != REPOSITORY or sys.platform != 'linux'):
+        raise ValueError('first attempt on the approved GitHub Actions Linux repository required')
+    raw = roster_path.read_bytes()
+    rows, lease = json.loads(raw), json.loads(lease_path.read_bytes())
+    ids, deadline = validate_lease(raw, rows, lease, parent=os.environ['B0_PARENT'],
+                                   commit=os.environ['GITHUB_SHA'], now=datetime.now(timezone.utc))
+    started = time.monotonic()
+    resource.setrlimit(resource.RLIMIT_CPU, (UNIT_SECONDS, UNIT_SECONDS))
+    out.mkdir(exist_ok=False)
+    (out / 'roster.json').write_bytes(raw)
+    (out / 'lease.json').write_bytes(lease_path.read_bytes())
+    records = []
+    halted = 'INITIALIZING'
+    in_flight = None
+
+    def save():
+        write(out / 'batch_state.json', {'records': records, 'unexecuted': ids[len(records):],
+              'in_flight': in_flight, 'halted': halted, 'total_wall_seconds': time.monotonic() - started,
+              'coordinator_cpu_seconds': time.process_time(), 'formal_units': 0})
+
+    save()
+    try:
+        verify_roster(runner.ASSETS, PARENTS, FIRST, rows)
+        runner.configure_v13()
+        if runner.hardware_bytes() < 6 << 30:
+            raise ValueError('insufficient runner memory')
+        scope = RMTScope(runner.ASSETS, ids)
+        write(out / 'identity.json', runner.source_identity() | {
+              'formal_units': 0, 'mode': 'full-domain B0 candidate tranche',
+              'init_wall_seconds': time.monotonic() - started,
+              'init_cpu_seconds': time.process_time(), 'wave_sha256': lease['roster_sha256'],
+              'parent_shard': lease['parent_shard'], 'lease_id': lease['lease_id']})
+        halted = None
+        for task, row in zip(ids, rows):
+            if runner.shutil.disk_usage(out).free <= runner.DISK_RESERVE:
+                halted = 'DISK_RESERVE'
+                break
+            if time.time() + UNIT_SECONDS >= deadline:
+                halted = 'CAMPAIGN_DEADLINE'
+                break
+            if time.process_time() >= UNIT_SECONDS - 5:
+                halted = 'COORDINATOR_CPU_RESERVE'
+                break
+            unit = out / digest(task)[:20]
+            unit.mkdir()
+            write(unit / 'binding.json', row)
+            in_flight = task
+            save()
+            record = monitor(unit, task, lock, scope, deadline)
+            if record['status'] == 'RETURNED':
+                result = json.loads((unit / 'subject.json').read_bytes())['result']
+                if result['math_verdict'] in (0, 1):
+                    evidence = audit_verdict(unit, task)
+                    write(unit / 'independent_status.json', evidence)
+                    if not evidence['verified']:
+                        halted = 'INDEPENDENT_CERTIFICATE_FAILED'
+                cross = result.get('cross_engine', {})
+                if {cross.get('tcscg_verdict'), cross.get('state_class_verdict')} == {0, 1}:
+                    halted = 'MATHEMATICAL_CONFLICT'
+            if record['status'] in {'DISK_RESERVE', 'CAMPAIGN_DEADLINE'}:
+                halted = record['status']
+            records.append(record)
+            in_flight = None
+            save()
+            if halted:
+                break
+    except BaseException:
+        halted = 'COORDINATOR_ERROR'
+        raise
+    finally:
+        save()
+
+
+if __name__ == '__main__':
+    for name in THREADS:
+        os.environ[name] = '1'
+    with LOCK.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        run(*(Path(value) for value in sys.argv[1:]), lock)

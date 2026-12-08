@@ -625,8 +625,20 @@ def _independent_verdict1_crosscheck(document, sc, journal=None):
             return ('AGREE' if agree else 'DISAGREE',
                     {'agree': bool(agree), 'reasons': [str(reason) for reason in reasons]})
 
-        return (journal.stage('independent-review', verify_certificate)
-                if journal is not None else verify_certificate())
+        if journal is None:
+            return verify_certificate()
+
+        def verify_bound_certificate():
+            status, outcome = verify_certificate()
+            return {'status': status, 'result': outcome,
+                    'request_sha256': _hash(document),
+                    'certificate_sha256': _hash(certificate)}
+
+        review = journal.stage('independent-review', verify_bound_certificate)
+        if (review['request_sha256'] != _hash(document)
+                or review['certificate_sha256'] != _hash(certificate)):
+            raise InvalidPairCheckpoint('independent review request or certificate differs')
+        return review['status'], review['result']
     except InvalidPairCheckpoint:
         raise
     except Exception as exc:  # noqa: BLE001 - oracle failure is never a pass

@@ -1,0 +1,70 @@
+name: RMT B0 leased shard
+on:
+  workflow_dispatch:
+    inputs:
+      parent:
+        required: true
+        type: string
+      bundle_tag:
+        required: true
+        type: string
+      bundle_sha256:
+        required: true
+        type: string
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: rmt-b0-${{ inputs.parent }}
+  cancel-in-progress: false
+jobs:
+  shard:
+    if: github.run_attempt == 1 && github.repository == 'Lucas-cs11/R6-E4-b0-public'
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    env:
+      B0_PARENT: ${{ inputs.parent }}
+      BUNDLE_TAG: ${{ inputs.bundle_tag }}
+      BUNDLE_SHA: ${{ inputs.bundle_sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Fetch fixed tranche inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$B0_PARENT" =~ ^m[0-9]+-[0-9]{3}$ ]]
+          [[ "$BUNDLE_TAG" =~ ^b0-input-[0-9a-f]{32}$ && "$BUNDLE_SHA" =~ ^[0-9a-f]{64}$ ]]
+          mkdir -p "$RUNNER_TEMP/b0-evidence"
+          bundle="$RUNNER_TEMP/b0-input.zip"
+          gh release download "$BUNDLE_TAG" --repo "$GITHUB_REPOSITORY" --pattern b0-input.zip --output "$bundle"
+          printf '%s  %s\n' "$BUNDLE_SHA" "$bundle" | sha256sum -c -
+          unzip -p "$bundle" roster.json > "$RUNNER_TEMP/roster.json"
+          unzip -p "$bundle" lease.json > "$RUNNER_TEMP/lease.json"
+          unzip -p "$bundle" assets.tar.gz > "$RUNNER_TEMP/assets.tar.gz"
+          python3 - "$RUNNER_TEMP/assets.tar.gz" <<'PY_TAR'
+          import re
+          import sys
+          import tarfile
+          asset = r"implementations/domain_v2/v7_logic_candidate_assets/"
+          allowed = re.compile(asset + r"(config_index[.]csv|task_binding[.]csv|models/[0-9a-f]{64}[.]json)")
+          with tarfile.open(sys.argv[1]) as archive:
+              members = archive.getmembers()
+              if len({m.name for m in members}) != len(members) or any(
+                      not m.isfile() or not allowed.fullmatch(m.name) for m in members):
+                  raise ValueError("unexpected B0 input archive member")
+              archive.extractall(members=members, filter="data")
+          PY_TAR
+      - name: Run leased candidate tasks
+        run: |
+          set -o pipefail
+          python3 -B -m scripts.run_b0_shard_hosted "$RUNNER_TEMP/roster.json" "$RUNNER_TEMP/lease.json" "$RUNNER_TEMP/b0-evidence/results" 2>&1 | tee "$RUNNER_TEMP/b0-evidence/job.log"
+      - name: Preserve raw evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rmt-b0-shard-${{ github.run_id }}
+          path: ${{ runner.temp }}/b0-evidence/
+          retention-days: 30
