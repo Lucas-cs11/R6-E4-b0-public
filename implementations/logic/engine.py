@@ -1013,6 +1013,14 @@ def _verify_tcscg_primary(result, document, initial, transitions, faults, comple
         'edges': len(graph.edges),
         'completion_nodes': len(graph.completions),
         'histories': sum(len(node.histories) for node in graph.nodes),
+        'maximum_retained_history_depth': max(map(len, graph.history_map())),
+        'maximum_observed_history_depth': max(
+            map(len, (history for history, _ in graph.history_index)),
+            default=0) if not graph.cutoff_successors else max(
+                max(map(len, graph.history_map())), max(len(s.history) for s in graph.cutoff_successors)),
+        'completion_histories': len(records),
+        'normal_completion_histories': sum(not rec['fault'] for _, rec in records),
+        'fault_completion_histories': sum(rec['fault'] for _, rec in records),
         'expanded_histories': graph.expanded_histories,
         'pending_histories': len(graph.pending_histories),
         'pending_reason': graph.pending_reason,
@@ -1021,6 +1029,7 @@ def _verify_tcscg_primary(result, document, initial, transitions, faults, comple
         'disabled_calls_avoided': graph.expanded_histories * len(net.transitions) - graph.enabled_attempts,
         'timed_successors': graph.timed_successors,
         'successor_computations': graph.successor_computations,
+        'successor_cache_hits': graph.enabled_attempts - graph.successor_computations,
         'cutoffs': len(graph.cutoffs),
         'cutoff_kinds': sorted({reason for _, _, reason in graph.cutoffs}),
         'word_pruned': graph.word_pruned,

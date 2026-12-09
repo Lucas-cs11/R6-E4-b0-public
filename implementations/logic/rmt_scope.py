@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 INDEX_SHA = '03b88b7704a0930aeeec7490f6880c34546d0a3818f3392ca5cdfb7cee426029'
 TASK_SHA = '4e7a706c4a2eb91c9932951011b155e60f46f89793345b7e412d18910a6f58a5'
 METHODS = ('S1E1','S1E0','S0E1','S0E0')
+V23_ROSTER_SHA = 'a83eeda3d0bf0c0692144be68f3360a24ab0d5e6f05dbbfa12644892547e74d5'
 
 
 def sha(data):
@@ -51,13 +52,37 @@ def verified_rows(path, checksum, key, wanted):
 
 
 class RMTScope:
-    def __init__(self, assets, task_ids):
+    def __init__(self, assets, task_ids, *, qualification_roster=None):
+        if qualification_roster is not None and sha(qualification_roster) != V23_ROSTER_SHA:
+            raise ValueError('unapproved qualification roster')
         self.assets = assets
         ids = set(task_ids)
         self.tasks = verified_rows(assets/'task_binding.csv',TASK_SHA,'task_id',ids)
         config_ids = {row['candidate_id'] for row in self.tasks.values()}
         self.configs = verified_rows(assets/'config_index.csv',INDEX_SHA,'candidate_id',config_ids)
         self.receipts = {}
+        self.qualification = None
+        if qualification_roster is not None:
+            qualified = {}
+            for entry in json.loads(qualification_roster)['configurations']:
+                for task in entry['tasks']:
+                    task_id = task['task_id']
+                    if self.tasks.get(task_id) != task or task_id in qualified:
+                        raise ValueError('qualification task differs from frozen binding')
+                    qualified[task_id] = (MappingProxyType(entry['proof']), MappingProxyType(entry['budget']))
+            if qualified.keys() != ids or len(ids) != 40:
+                raise ValueError('qualification must include the entire approved roster')
+            self.qualification = MappingProxyType(qualified)
+
+    def budget_for(self, task_id, tier='B0'):
+        method = self.tasks[task_id]['method_id']
+        if self.qualification is not None:
+            if tier != 'B0':
+                raise ValueError('qualification rejects caller budget overrides')
+            return {'engine':'tcscg', **self.qualification[task_id][1], 'ablation':method}
+        multiplier = {'B0':1, 'B1':2, 'B2':4}[tier]
+        return {key:value * multiplier if key.startswith('max_') else value
+                for key,value in BUDGET.items()} | {'ablation':method}
 
     def run(self, task_id, *, checkpoint=None, record_input=None, tier="B0"):
         start, cpu = monotonic(), process_time()
@@ -77,13 +102,25 @@ class RMTScope:
                 'model_sha256':checksum,
                 'proof_source_sha256':sha((ROOT/'scripts/prove_logic_family_boundary.py').read_bytes()),
                 'scope':'all reachable non-completed markings; no liveness or exhaustion claim'}
-        cap_multiplier = {'B0':1,'B1':2,'B2':4}[tier]
-        budget = {key:value * cap_multiplier if key.startswith('max_') else value
-                  for key,value in BUDGET.items()}
-        request = make_request(model,row,budget | {'ablation':method})
+        budget = self.budget_for(task_id, tier)
+        request = make_request(model, row, budget)
         proof = self.receipts[checksum] | {
-            'task_id':task_id,'budget_tier':tier,'spec_sha256':row['spec_sha256'],'roster_sha256':TASK_SHA,
+            'task_id':task_id, 'budget_tier':tier, 'spec_sha256':row['spec_sha256'], 'roster_sha256':TASK_SHA,
             'request_sha256':sha(json.dumps(request,sort_keys=True,separators=(',',':')).encode())}
+        if self.qualification is not None:
+            from scripts.audit_rmt_completion_depth_v22 import bound_model
+
+            declared, approved = self.qualification[task_id]
+            lower, upper, _ = bound_model(model)
+            if (declared['model_sha256'] != checksum or declared['config_id'] != row['candidate_id']
+                    or (lower, upper) != (int(declared['minimum_firings']),
+                                          int(declared['maximum_completion_firings']))
+                    or budget['max_depth'] != upper or budget['max_states'] != max(150, upper + 1)
+                    or request['budget'] != {'engine':'tcscg', **approved, 'ablation':method}):
+                raise ValueError('actual request differs from certified qualification budget')
+            proof.update(budget_tier='V23_QUALIFICATION', qualification_roster_sha256=V23_ROSTER_SHA,
+                         minimum_firings=lower, maximum_completion_firings=upper,
+                         budget_sha256=sha(json.dumps(budget,sort_keys=True,separators=(',',':')).encode()))
         timings = {'proof_and_request_wall_seconds':monotonic()-start,
                    'proof_and_request_cpu_seconds':process_time()-cpu}
         if record_input is not None:

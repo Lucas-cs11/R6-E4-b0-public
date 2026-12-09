@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from implementations.logic.certificate import check_zero
-from implementations.logic.rmt_scope import TASK_SHA
+from implementations.logic.rmt_scope import TASK_SHA, V23_ROSTER_SHA
 from oracles.independent import verdict1_raw
 from scripts.plan_b0_stage import B0
 
@@ -74,7 +74,7 @@ def _audit_exhaustion(unit, request, result):
             'independent_review_file_sha256': review_file_hash}
 
 
-def audit_verdict(unit, task_id):
+def audit_verdict(unit, task_id, *, qualification_budget=None):
     """Reconcile the determinate return with the bound independent evidence."""
     try:
         row = json.loads((unit / 'binding.json').read_bytes())
@@ -85,15 +85,22 @@ def audit_verdict(unit, task_id):
         result = subject['result']
         request_sha = _canonical(request, ensure_ascii=True)
         verdict = result['math_verdict']
+        frozen_budget = qualification_budget is not None
+        budget_valid = (
+            request['budget'] == qualification_budget
+            and proof.get('qualification_roster_sha256') == V23_ROSTER_SHA
+            and proof.get('budget_sha256') == _canonical(request['budget'], ensure_ascii=True)
+            if frozen_budget else all(request['budget'][k] == v for k, v in B0.items())
+        )
         if (task['task_id'] != task_id or proof['task_id'] != task_id
                 or request['budget']['ablation'] != task['method_id']
                 or proof['spec_sha256'] != task['spec_sha256']
                 or proof['model_sha256'] != task['model_sha256']
                 or proof['status'] != 'PROVEN'
                 or proof['method'] != 'RMT_DEFINITION6_INDUCTIVE_V1'
-                or proof['budget_tier'] != 'B0'
+                or proof['budget_tier'] != ('V23_QUALIFICATION' if frozen_budget else 'B0')
                 or proof['roster_sha256'] != TASK_SHA
-                or any(request['budget'][key] != value for key, value in B0.items())
+                or not budget_valid
                 or proof['request_sha256'] != request_sha
                 or subject['request_sha256'] != request_sha
                 or result['E_L']['boundary_check'] != proof

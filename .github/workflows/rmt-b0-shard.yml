@@ -21,7 +21,7 @@ jobs:
   shard:
     if: github.run_attempt == 1 && github.repository == 'Lucas-cs11/R6-E4-b0-public'
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.parent == 'profile-v20' && 45 || 80 }}
+    timeout-minutes: ${{ inputs.parent == 'qualify-v23' && 120 || inputs.parent == 'profile-v20' && 45 || 80 }}
     env:
       B0_PARENT: ${{ inputs.parent }}
       BUNDLE_TAG: ${{ inputs.bundle_tag }}
@@ -36,7 +36,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          [[ "$B0_PARENT" =~ ^m[0-9]+-[0-9]{3}$ || "$B0_PARENT" == profile-v20 || "$B0_PARENT" == replay-v21 ]]
+          [[ "$B0_PARENT" =~ ^m[0-9]+-[0-9]{3}$ || "$B0_PARENT" == profile-v20 || "$B0_PARENT" == replay-v21 || "$B0_PARENT" == qualify-v23 ]]
           [[ "$BUNDLE_TAG" =~ ^b0-input-[0-9a-f]{32}$ && "$BUNDLE_SHA" =~ ^[0-9a-f]{64}$ ]]
           mkdir -p "$RUNNER_TEMP/b0-evidence"
           bundle="$RUNNER_TEMP/b0-input.zip"
