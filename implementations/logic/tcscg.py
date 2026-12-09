@@ -36,6 +36,8 @@ structural candidate-word result used by the timed stage.
 from collections import deque
 from dataclasses import dataclass, replace
 from functools import lru_cache
+import heapq
+from time import monotonic
 from fractions import Fraction
 
 from .state_classes import Net, StateClass, Transition, Zone, _enabled, explore, initial_class, successor
@@ -103,6 +105,7 @@ class TCSCG:
     enabled_attempts: int = 0
     timed_successors: int = 0
     successor_computations: int = 0
+    first_completion_seconds: tuple = (None, None)
 
     def node_for(self, history):
         for known, index in self.history_index:
@@ -115,7 +118,8 @@ class TCSCG:
 
 
 def build(net, *, horizon, max_depth, max_states, L, completion_markings,
-          ablation=None, previous=None, max_history_expansions=None, max_successor_attempts=None):
+          ablation=None, previous=None, max_history_expansions=None, max_successor_attempts=None,
+          search_order='fifo', progress_weights=()):
     """Construct the TCSCG for one finite (L, horizon) budget.
 
     ``max_depth`` bounds the firing-history length, ``max_states`` bounds the
@@ -154,7 +158,36 @@ def build(net, *, horizon, max_depth, max_states, L, completion_markings,
     first_completion = ablation != 'no_first_completion'
     dedup = ablation != 'no_dedup'
 
-    binding = (net, horizon, L, frozenset(marks), ablation)
+    if search_order not in ('fifo', 'depth_first', 'progress'):
+        raise ValueError('unknown TCSCG search order')
+    if (search_order == 'progress') != bool(progress_weights):
+        raise ValueError('progress ordering requires scoped weights')
+    progress_weights = tuple(sorted(progress_weights))
+    weights = dict(progress_weights)
+    binding = (net, horizon, L, frozenset(marks), ablation, search_order, progress_weights)
+    started = monotonic()
+    first_times = [None, None]
+    queue = deque() if search_order == 'fifo' else []
+
+    def offer(state):
+        if search_order == 'fifo':
+            queue.append(state)
+        else:
+            progress = sum(weights.get(p, 0) * n for p, n in state.marking) if weights else 0
+            heapq.heappush(queue, (-progress, -len(state.history), state.history, state))
+
+    def peek():
+        return queue[0] if search_order == 'fifo' else queue[0][-1]
+
+    def discard():
+        if search_order == 'fifo':
+            queue.popleft()
+        else:
+            heapq.heappop(queue)
+
+    def pending():
+        return tuple(queue) if search_order == 'fifo' else tuple(row[-1] for row in sorted(queue))
+
     expansion_count = enabled_attempts = timed_successors = previous_computations = 0
     pending_reason = None
 
@@ -172,7 +205,7 @@ def build(net, *, horizon, max_depth, max_states, L, completion_markings,
         nodes = [{'marking': root.marking, 'zone': root.zone,
                   'histories': {root.history}, 'complete': root.marking in marks}]
         history_to_node = {root.history: 0}
-        queue = deque([root])
+        offer(root)
         edges = set()
         word_pruned = 0
     else:
@@ -191,13 +224,15 @@ def build(net, *, horizon, max_depth, max_states, L, completion_markings,
         nodes = [{'marking': node.marking, 'zone': node.zone,
                   'histories': set(node.histories), 'complete': node.complete} for node in previous.nodes]
         history_to_node = previous.history_map()
-        queue = deque(previous.pending_histories)
+        for state in previous.pending_histories:
+            offer(state)
+        first_times = list(previous.first_completion_seconds)
         expansion_count = previous.expanded_histories
         enabled_attempts = previous.enabled_attempts
         timed_successors = previous.timed_successors
         previous_computations = previous.successor_computations
-        if len({row.history for row in queue}) != len(queue) or any(
-                row.history not in history_to_node for row in queue):
+        if len({row.history for row in pending()}) != len(queue) or any(
+                row.history not in history_to_node for row in pending()):
             raise ValueError('TCSCG pending histories differ from the graph')
         edges = set(previous.edges)
         word_pruned = previous.word_pruned
@@ -222,13 +257,15 @@ def build(net, *, horizon, max_depth, max_states, L, completion_markings,
             index[key] = target
             nodes.append({'marking': nxt.marking, 'zone': nxt.zone,
                           'histories': set(), 'complete': nxt.marking in marks})
+        if nodes[target]['complete'] and first_times[int(nxt.faulty)] is None and previous is None:
+            first_times[int(nxt.faulty)] = monotonic() - started
         nodes[target]['histories'].add(nxt.history)
         history_to_node[nxt.history] = target
         edges.add(Edge(source, transition, target))
         pair = (target, nxt.history)
         if pair not in expanded:
             expanded.add(pair)
-            queue.append(nxt)
+            offer(nxt)
 
     if previous is not None:
         for (source, transition, _), nxt in zip(previous.cutoffs, previous.cutoff_successors):
@@ -237,10 +274,10 @@ def build(net, *, horizon, max_depth, max_states, L, completion_markings,
                 raise ValueError('TCSCG checkpoint frontier history differs')
             retain(source, transition, nxt)
     while queue:
-        state = queue[0]
+        state = peek()
         source = history_to_node[state.history]
         if first_completion and nodes[source]['complete']:
-            queue.popleft()
+            discard()
             continue
         eligible = enabled(state.marking)
         if max_history_expansions is not None and expansion_count >= max_history_expansions:
@@ -249,7 +286,7 @@ def build(net, *, horizon, max_depth, max_states, L, completion_markings,
         if max_successor_attempts is not None and enabled_attempts + len(eligible) > max_successor_attempts:
             pending_reason = 'max_successor_attempts'
             break
-        queue.popleft()
+        discard()
         expansion_count += 1
         enabled_attempts += len(eligible)
         for tr in eligible:
@@ -272,8 +309,8 @@ def build(net, *, horizon, max_depth, max_states, L, completion_markings,
                  tuple(sorted(history_to_node.items(), key=lambda item: item[1])),
                  tuple(cutoff_successors), binding,
                  (max_depth, max_states, max_history_expansions, max_successor_attempts),
-                 tuple(queue), pending_reason, expansion_count, enabled_attempts, timed_successors,
-                 previous_computations + timed_target.cache_info().misses)
+                 pending(), pending_reason, expansion_count, enabled_attempts, timed_successors,
+                 previous_computations + timed_target.cache_info().misses, tuple(first_times))
 
 
 def coverage(tcscg, net, *, horizon, max_depth, max_states, completion_markings, L):

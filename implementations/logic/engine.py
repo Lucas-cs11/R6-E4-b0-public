@@ -651,7 +651,8 @@ def _independent_verdict1_crosscheck(document, sc, journal=None):
 def _class_graph_verdict(result, document, initial, transitions, faults, completions, marks, L, H,
                          budget, mechanism, boundary_status, boundary, sc, sync,
                          synchronizer_transitions, states, edges, completion_indices,
-                         cutoffs, word_pruned, records, name, checkpoint=None, pending=(), pending_reason=None):
+                         cutoffs, word_pruned, records, name, checkpoint=None, pending=(), pending_reason=None,
+                         search_started=None):
     """Shared verdict/evidence pipeline for class-graph explorations.
 
     ``states`` supplies the class count; ``records`` is the list of
@@ -860,6 +861,8 @@ def _class_graph_verdict(result, document, initial, transitions, faults, complet
         result['U_L'] = _convert(exit_frontier)
         result['statistics'] = statistics()
         if boundary_status == 'PROVEN' and replayed:
+            if search_started is not None:
+                result['E_L']['first_replayed_pair_wall_seconds'] = monotonic() - search_started
             result.update(v_L=0, math_verdict=0, execution_status='WITNESS_FOUND')
         else:
             result.update(v_L='PERP', math_verdict='PERP', execution_status='INCOMPLETE')
@@ -991,7 +994,11 @@ def _verify_tcscg_primary(result, document, initial, transitions, faults, comple
                                                    tr['lo'], tr['hi'], tr['label'],
                                                    tr['id'] in faults)
                                 for tr in transitions])
-    graph_inputs = {'horizon':H, 'L':L, 'completion_markings':[dict(marking) for marking in marks]}
+    order = boundary.get('qualification_search_order', 'fifo')
+    weights = boundary.get('qualification_progress_weights', ())
+    graph_inputs = {'horizon':H, 'L':L, 'completion_markings':[dict(marking) for marking in marks],
+                    'search_order': order, 'progress_weights': weights}
+    search_started, search_cpu = monotonic(), process_time()
     previous_graph = None
     if checkpoint and ('graph_in' in checkpoint or 'graph_out' in checkpoint):
         from . import tcscg_disk
@@ -1000,6 +1007,7 @@ def _verify_tcscg_primary(result, document, initial, transitions, faults, comple
     graph = tcscg.build(net, max_depth=mechanism['max_depth'], max_states=budget['max_states'],
                         previous=previous_graph, max_history_expansions=budget.get('max_history_expansions'),
                         max_successor_attempts=budget.get('max_successor_attempts'), **graph_inputs)
+    graph_wall, graph_cpu = monotonic() - search_started, process_time() - search_cpu
     if checkpoint and 'graph_out' in checkpoint:
         tcscg_disk.save(checkpoint['graph_out'], graph)
     records = []
@@ -1009,6 +1017,11 @@ def _verify_tcscg_primary(result, document, initial, transitions, faults, comple
                                                         list(history), H)))
     result['E_L']['tcscg'] = {
         'engine': 'tcscg',
+        'search_order': order,
+        'graph_wall_seconds': graph_wall,
+        'graph_cpu_seconds': graph_cpu,
+        'first_normal_completion_wall_seconds': graph.first_completion_seconds[0],
+        'first_fault_completion_wall_seconds': graph.first_completion_seconds[1],
         'nodes': len(graph.nodes),
         'edges': len(graph.edges),
         'completion_nodes': len(graph.completions),
@@ -1042,7 +1055,36 @@ def _verify_tcscg_primary(result, document, initial, transitions, faults, comple
                                 [(e.source, e.transition, e.target) for e in graph.edges],
                                 graph.completions, tuple(zip(graph.cutoffs, graph.cutoff_successors, strict=True)),
                                 graph.word_pruned,
-                                records, 'tcscg', checkpoint, graph.pending_histories, graph.pending_reason)
+                                records, 'tcscg', checkpoint, graph.pending_histories, graph.pending_reason, search_started)
+
+
+def _route_qualification_evidence(document, result):
+    """Certify candidate evidence without a second full state-class solve."""
+    verdict = result['math_verdict']
+    route = {'status':'NOT_RUN_SUBJECT_UNRESOLVED' if verdict == 'PERP' else 'NOT_RUN_EVIDENCE_ROUTED',
+             'reference_engine':'state_class', 'tcscg_verdict':verdict, 'state_class_verdict':None,
+             'reference_wall_seconds':None, 'reference_cpu_seconds':None}
+    result['cross_engine'] = route
+    if verdict == 'PERP':
+        return result
+    if verdict == 0:
+        from .certificate import check_zero
+        start, cpu = monotonic(), process_time()
+        valid, detail = check_zero(document, result['E_L']['candidate_witness'])
+        route['independent_witness'] = {'valid':valid, 'details':detail,
+                                        'wall_seconds':monotonic() - start,
+                                        'cpu_seconds':process_time() - cpu}
+    else:
+        independent = result.get('independent_crosscheck')
+        valid = (verdict == 1 and not result['U_L'] and isinstance(independent, dict)
+                 and independent.get('agree') is True
+                 and result['E_L'].get('exhaustion', {}).get('exploration_complete') is True)
+        detail = 'complete independent exhaustion is required'
+    if not valid:
+        result['U_L'].append({'stage':'qualification_independent_evidence', 'reason':'UNCERTIFIED',
+                              'candidate_verdict':verdict, 'details':detail})
+        result.update(v_L='PERP', math_verdict='PERP', execution_status='INCOMPLETE')
+    return result
 
 
 def _verify_tcscg(result, document, initial, transitions, faults, completions, marks, L, H,
@@ -1057,12 +1099,17 @@ def _verify_tcscg(result, document, initial, transitions, faults, completions, m
     It is reported as ``ENGINE_VERDICT_DISAGREE`` and the formal result is
     demoted to PERP/INCOMPLETE with both candidate verdicts preserved.
     """
+    subject_start, subject_cpu = monotonic(), process_time()
     _verify_tcscg_primary(result, document, initial, transitions, faults, completions,
                           marks, L, H, budget, mechanism, boundary_status, boundary,
                           **({'checkpoint': checkpoint} if checkpoint else {}))
     if any(isinstance(item, dict) and item.get('reason') == 'MODULE_UNAVAILABLE'
            for item in result['U_L']):
         return result
+    if boundary.get('qualification_reference_policy') == 'evidence_only':
+        result['E_L']['subject_resources'] = {'wall_seconds':monotonic()-subject_start,
+                                                'cpu_seconds':process_time()-subject_cpu}
+        return _route_qualification_evidence(document, result)
     reference = _new_result()
     reference_start, reference_cpu = monotonic(), process_time()
     _verify_state_class(reference, document, initial, transitions, faults, completions,
