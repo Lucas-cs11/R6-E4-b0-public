@@ -69,8 +69,8 @@ def compare_successors(old):
                 u, v = old.successor(left, a, t[0], horizon), new.successor(right, b, t[0], horizon)
                 assert (u is None) == (v is None), (a, t, horizon, u, v)
                 if u is not None:
-                    assert (u.marking, u.zone.clocks, u.zone.matrix, u.history, u.word, u.fault) == (
-                        v.marking, v.zone.clocks, v.zone.matrix, v.history, v.word, v.fault)
+                    assert (u.marking, u.zone.clocks, u.zone.matrix, u.history, u.word, u.faulty) == (
+                        v.marking, v.zone.clocks, v.zone.matrix, v.history, v.word, v.faulty)
                     queue.append((u, v))
                 examined += 1
     return examined
