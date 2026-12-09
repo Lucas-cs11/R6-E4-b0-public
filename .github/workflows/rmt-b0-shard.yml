@@ -30,12 +30,13 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Fetch fixed tranche inputs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          [[ "$B0_PARENT" =~ ^m[0-9]+-[0-9]{3}$ || "$B0_PARENT" == profile-v20 ]]
+          [[ "$B0_PARENT" =~ ^m[0-9]+-[0-9]{3}$ || "$B0_PARENT" == profile-v20 || "$B0_PARENT" == replay-v21 ]]
           [[ "$BUNDLE_TAG" =~ ^b0-input-[0-9a-f]{32}$ && "$BUNDLE_SHA" =~ ^[0-9a-f]{64}$ ]]
           mkdir -p "$RUNNER_TEMP/b0-evidence"
           bundle="$RUNNER_TEMP/b0-input.zip"
@@ -57,6 +58,9 @@ jobs:
                   raise ValueError("unexpected B0 input archive member")
               archive.extractall(members=members, filter="data")
           PY_TAR
+      - name: Verify exact timing operations against the frozen baseline
+        if: inputs.parent == 'replay-v21'
+        run: python3 -B -m scripts.check_v21_dbm "$RUNNER_TEMP/b0-evidence/dbm_comparison.json"
       - name: Run leased candidate tasks
         run: |
           set -o pipefail

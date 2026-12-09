@@ -22,6 +22,7 @@ REPOSITORY = 'Lucas-cs11/R6-E4-b0-public'
 UNIT_SECONDS = 60
 PROFILE_SHA = 'f67502aece6d291f4b8425e17d4b46c315075608bf681bcc2a2df1075d7ff97e'
 PROFILE_WALL_SECONDS = 2700
+REPLAY_SHA = '49864bdd30a367050c051d9d112852c0680888acdbe727dac3ce569a0ba237e4'
 
 
 def validate_lease(raw, rows, lease, *, parent, commit, now):
@@ -71,6 +72,7 @@ def run(roster_path, lease_path, out, lock):
         raise ValueError('first attempt on the approved GitHub Actions Linux repository required')
     raw = roster_path.read_bytes()
     profile = os.getenv('B0_PARENT') == 'profile-v20'
+    replay = os.getenv('B0_PARENT') == 'replay-v21'
     lease = json.loads(lease_path.read_bytes())
     if profile:
         if sha256(raw).hexdigest() != PROFILE_SHA:
@@ -84,6 +86,17 @@ def run(roster_path, lease_path, out, lock):
         if len(ids) != 20 or len(set(ids)) != 20:
             raise ValueError('invalid profiling count')
         deadline = time.time() + PROFILE_WALL_SECONDS
+    elif replay:
+        if (sha256(raw).hexdigest() != REPLAY_SHA
+                or lease.get('roster_sha256') != REPLAY_SHA
+                or lease.get('source_commit') != os.environ['GITHUB_SHA']
+                or lease.get('attempt_kind') != 'V21_POST_OPTIMIZATION'):
+            raise ValueError('repair evidence must match the original 64-task roster')
+        rows = json.loads(raw)
+        ids = [row['task']['task_id'] for row in rows]
+        if len(ids) != 64 or len(set(ids)) != 64:
+            raise ValueError('invalid repair attempt count')
+        deadline = time.time() + 80 * 60
     else:
         rows = json.loads(raw)
         ids, deadline = validate_lease(raw, rows, lease, parent=os.environ['B0_PARENT'],
@@ -100,7 +113,7 @@ def run(roster_path, lease_path, out, lock):
     def save():
         write(out / 'batch_state.json', {'records': records, 'unexecuted': ids[len(records):],
               'in_flight': in_flight, 'halted': halted, 'total_wall_seconds': time.monotonic() - started,
-              'coordinator_cpu_seconds': time.process_time(), 'formal_units': 0, 'profile_only': profile})
+              'coordinator_cpu_seconds': time.process_time(), 'formal_units': 0, 'profile_only': profile, 'repair_replay': replay})
 
     save()
     try:
@@ -108,13 +121,15 @@ def run(roster_path, lease_path, out, lock):
             os.environ['RMT_B0_PROFILE_PHASES'] = '1'
         else:
             verify_roster(runner.ASSETS, PARENTS, FIRST, rows)
+            if replay:
+                os.environ['RMT_B0_PROFILE_PHASES'] = '1'
         runner.configure_v13()
         os.environ['RMT_B0_TRACE_TIMEOUT'] = '1'
         if runner.hardware_bytes() < 6 << 30:
             raise ValueError('insufficient runner memory')
         scope = RMTScope(runner.ASSETS, ids)
         write(out / 'identity.json', runner.source_identity() | {
-              'formal_units': 0, 'mode': 'v20 profiling only' if profile else 'full-domain B0 candidate tranche',
+              'formal_units': 0, 'mode': 'v20 profiling only' if profile else ('v21 repair replay' if replay else 'full-domain B0 candidate tranche'),
               'init_wall_seconds': time.monotonic() - started,
               'init_cpu_seconds': time.process_time(), 'wave_sha256': lease['roster_sha256'],
               'parent_shard': lease['parent_shard'], 'lease_id': lease['lease_id']})

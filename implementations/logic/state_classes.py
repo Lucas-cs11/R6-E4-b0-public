@@ -105,10 +105,31 @@ def _close(matrix):
 
 
 def _constrain(matrix, i, j, bound):
-    d = [list(row) for row in matrix]
-    if d[i][j] is None or bound < d[i][j]:
-        d[i][j] = bound
-    return _close(d)
+    """Insert one edge into a closed, feasible DBM in quadratic time."""
+    old_bound = matrix[i][j]
+    if old_bound is not None and old_bound <= bound:
+        return matrix
+    reverse = matrix[j][i]
+    if reverse is not None and reverse + bound < 0:
+        return None
+    # Without a negative cycle, a shortest path needs the new edge at most
+    # once. Use the original matrix for both sides of that edge.
+    column = matrix[j]
+    updated = []
+    for row in matrix:
+        into_edge = row[i]
+        if into_edge is None:
+            updated.append(row)
+            continue
+        prefix = into_edge + bound
+        values = list(row)
+        for target, suffix in enumerate(column):
+            if suffix is not None:
+                candidate = prefix + suffix
+                if values[target] is None or candidate < values[target]:
+                    values[target] = candidate
+        updated.append(tuple(values))
+    return tuple(updated)
 
 
 @dataclass(frozen=True)
@@ -164,10 +185,11 @@ def successor(net, state, transition_id, horizon=None):
             raise ValueError("horizon must be nonnegative")
     # Time elapse: all nonzero clocks advance at the same rate. Forget only
     # their individual upper bounds; pairwise differences remain unchanged.
-    d = [list(row) for row in state.zone.matrix]
-    for i in range(1, len(clocks)):
-        d[i][0] = None
-    d = _close(d)
+    # Relaxing the whole upper-bound column keeps the matrix closed.
+    # An intermediate zero can only lose paths. An unchanged finite
+    # destination retains the old triangle inequalities.
+    matrix = state.zone.matrix
+    d = (matrix[0],) + tuple((None,) + row[1:] for row in matrix[1:])
     for active in net.transitions:
         if active.id in before and active.latest is not None:
             d = _constrain(d, clocks.index('t:' + active.id), 0, active.latest)
@@ -190,7 +212,7 @@ def successor(net, state, transition_id, horizon=None):
     # and column, thus preserving correlations with all persistent clocks.
     source = [0, 1] + [clocks.index('t:' + t.id) if t.id in persistent else 0
                        for t in net.transitions if t.id in after_enabled]
-    post = _close([[d[i][j] for j in source] for i in source])
+    post = tuple(tuple(d[i][j] for j in source) for i in source)
     word = state.word + ((tr.label,) if tr.label is not None else ())
     return StateClass(after, Zone(new_clocks, post), state.history + (tr.id,),
                       word, state.faulty or tr.fault)
