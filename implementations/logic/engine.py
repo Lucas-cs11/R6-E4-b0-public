@@ -215,6 +215,9 @@ def _parse(document):
     for key in ('max_states', 'max_paths', 'max_pairs'):
         if type(budget[key]) is not int or budget[key] <= 0:
             raise ValueError('invalid budget: ' + key)
+    for key in ('max_history_expansions', 'max_successor_attempts'):
+        if key in budget and (type(budget[key]) is not int or budget[key] <= 0):
+            raise ValueError('invalid budget: ' + key)
     engine_key = budget.get('engine')
     if engine_key is not None and engine_key not in ('history', 'state_class', 'tcscg'):
         raise ValueError('invalid budget engine')
@@ -648,7 +651,7 @@ def _independent_verdict1_crosscheck(document, sc, journal=None):
 def _class_graph_verdict(result, document, initial, transitions, faults, completions, marks, L, H,
                          budget, mechanism, boundary_status, boundary, sc, sync,
                          synchronizer_transitions, states, edges, completion_indices,
-                         cutoffs, word_pruned, records, name, checkpoint=None):
+                         cutoffs, word_pruned, records, name, checkpoint=None, pending=(), pending_reason=None):
     """Shared verdict/evidence pipeline for class-graph explorations.
 
     ``states`` supplies the class count; ``records`` is the list of
@@ -666,6 +669,12 @@ def _class_graph_verdict(result, document, initial, transitions, faults, complet
                                'zone': {'clocks': nxt.zone.clocks, 'matrix': nxt.zone.matrix}}}
         for (i, tid, reason), nxt in cutoffs
     ]
+    frontier.extend({
+        'stage': name + '_exploration', 'reason': pending_reason.upper(),
+        'pending_history': {'history': state.history, 'marking': dict(state.marking),
+                            'word': state.word, 'fault': state.faulty,
+                            'zone': {'clocks': state.zone.clocks, 'matrix': state.zone.matrix}},
+    } for state in pending)
     complete = {False: [], True: []}
     for index, record in records:
         complete[record['fault']].append(record)
@@ -787,7 +796,7 @@ def _class_graph_verdict(result, document, initial, transitions, faults, complet
     if checkpoint and 'pairs' in checkpoint:
         from .pair_checkpoint import PairCheckpoint
         resume = checkpoint.get('resume_pairs', False)
-        stable = not cutoffs and (synchronizer_result is None or synchronizer_result.complete)
+        stable = not cutoffs and not pending and (synchronizer_result is None or synchronizer_result.complete)
         if stable:
             journal = PairCheckpoint(checkpoint['pairs'], document=document,
                                      frontier_digest=_hash(_convert([records, candidates])),
@@ -856,7 +865,7 @@ def _class_graph_verdict(result, document, initial, transitions, faults, complet
             result.update(v_L='PERP', math_verdict='PERP', execution_status='INCOMPLETE')
         return result
     synchronizer_exhausted = synchronizer_result is None or synchronizer_result.complete
-    if (not cutoffs and synchronizer_exhausted and boundary_status == 'PROVEN'
+    if (not cutoffs and not pending and synchronizer_exhausted and boundary_status == 'PROVEN'
             and not stopped):
         exhaustion = {'exploration_complete': True,
                       'synchronizer_enabled': mechanism['synchronizer'],
@@ -989,7 +998,8 @@ def _verify_tcscg_primary(result, document, initial, transitions, faults, comple
         if 'graph_in' in checkpoint:
             previous_graph = tcscg_disk.load(checkpoint['graph_in'], net=net, **graph_inputs)
     graph = tcscg.build(net, max_depth=mechanism['max_depth'], max_states=budget['max_states'],
-                        previous=previous_graph, **graph_inputs)
+                        previous=previous_graph, max_history_expansions=budget.get('max_history_expansions'),
+                        max_successor_attempts=budget.get('max_successor_attempts'), **graph_inputs)
     if checkpoint and 'graph_out' in checkpoint:
         tcscg_disk.save(checkpoint['graph_out'], graph)
     records = []
@@ -1003,6 +1013,14 @@ def _verify_tcscg_primary(result, document, initial, transitions, faults, comple
         'edges': len(graph.edges),
         'completion_nodes': len(graph.completions),
         'histories': sum(len(node.histories) for node in graph.nodes),
+        'expanded_histories': graph.expanded_histories,
+        'pending_histories': len(graph.pending_histories),
+        'pending_reason': graph.pending_reason,
+        'net_transitions': len(net.transitions),
+        'enabled_attempts': graph.enabled_attempts,
+        'disabled_calls_avoided': graph.expanded_histories * len(net.transitions) - graph.enabled_attempts,
+        'timed_successors': graph.timed_successors,
+        'successor_computations': graph.successor_computations,
         'cutoffs': len(graph.cutoffs),
         'cutoff_kinds': sorted({reason for _, _, reason in graph.cutoffs}),
         'word_pruned': graph.word_pruned,
@@ -1015,7 +1033,7 @@ def _verify_tcscg_primary(result, document, initial, transitions, faults, comple
                                 [(e.source, e.transition, e.target) for e in graph.edges],
                                 graph.completions, tuple(zip(graph.cutoffs, graph.cutoff_successors, strict=True)),
                                 graph.word_pruned,
-                                records, 'tcscg', checkpoint)
+                                records, 'tcscg', checkpoint, graph.pending_histories, graph.pending_reason)
 
 
 def _verify_tcscg(result, document, initial, transitions, faults, completions, marks, L, H,

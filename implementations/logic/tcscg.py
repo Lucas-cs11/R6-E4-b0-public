@@ -34,10 +34,11 @@ No verdict or certificate is produced here.  ``screening`` only reports the
 structural candidate-word result used by the timed stage.
 """
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import lru_cache
 from fractions import Fraction
 
-from .state_classes import Net, Transition, Zone, explore, initial_class, successor
+from .state_classes import Net, Transition, Zone, _enabled, explore, initial_class, successor
 
 ABLATIONS = ('no_clock_constraints', 'no_invariants',
              'no_first_completion', 'no_dedup')
@@ -96,6 +97,12 @@ class TCSCG:
     cutoff_successors: tuple = ()
     resume_binding: tuple = ()
     resume_budget: tuple = ()
+    pending_histories: tuple = ()
+    pending_reason: str | None = None
+    expanded_histories: int = 0
+    enabled_attempts: int = 0
+    timed_successors: int = 0
+    successor_computations: int = 0
 
     def node_for(self, history):
         for known, index in self.history_index:
@@ -108,7 +115,7 @@ class TCSCG:
 
 
 def build(net, *, horizon, max_depth, max_states, L, completion_markings,
-          ablation=None, previous=None):
+          ablation=None, previous=None, max_history_expansions=None, max_successor_attempts=None):
     """Construct the TCSCG for one finite (L, horizon) budget.
 
     ``max_depth`` bounds the firing-history length, ``max_states`` bounds the
@@ -126,14 +133,9 @@ def build(net, *, horizon, max_depth, max_states, L, completion_markings,
     edge set stays correct (the successor class depends only on the source
     class and the transition, so no edge is added or lost).
 
-    Complexity: ``O(H * |T|)`` successor calls, where ``H`` is the number of
-    distinct histories retained inside the ``(L, max_depth)`` budget and
-    ``|T|`` the transition count; each history is stored in exactly one node,
-    so memory is ``O(H + |C| + |E|)`` with ``|C| <= H`` classes.  ``H`` is
-    bounded by the same budget that already bounded the retained history sets;
-    on a cyclic net it can grow exponentially in ``max_depth``, which is why
-    the depth/word budget (or an external ``max_states`` cutoff) stays
-    mandatory.
+    The optional history and successor budgets stop at a whole-history
+    boundary. The successor budget counts enabled edges considered per
+    history, including cache hits, so caching never changes the budget.
     """
     if type(max_depth) is not int or max_depth < 0:
         raise ValueError('max_depth must be a nonnegative integer')
@@ -141,6 +143,9 @@ def build(net, *, horizon, max_depth, max_states, L, completion_markings,
         raise ValueError('max_states must be positive')
     if type(L) is not int or L < 0:
         raise ValueError('L must be a nonnegative integer')
+    for cap in (max_history_expansions, max_successor_attempts):
+        if cap is not None and (type(cap) is not int or cap < 1):
+            raise ValueError('history and successor limits must be positive integers')
     horizon = Fraction(horizon)
     if horizon < 0:
         raise ValueError('horizon must be nonnegative')
@@ -150,6 +155,18 @@ def build(net, *, horizon, max_depth, max_states, L, completion_markings,
     dedup = ablation != 'no_dedup'
 
     binding = (net, horizon, L, frozenset(marks), ablation)
+    expansion_count = enabled_attempts = timed_successors = previous_computations = 0
+    pending_reason = None
+
+    @lru_cache(maxsize=4096)
+    def enabled(marking):
+        return tuple(tr for tr in base.transitions if _enabled(marking, tr))
+
+    @lru_cache(maxsize=4096)
+    def timed_target(marking, zone, transition_id):
+        neutral = StateClass(marking, zone, (), (), False)
+        return successor(base, neutral, transition_id, horizon)
+
     if previous is None:
         root = initial_class(base)
         nodes = [{'marking': root.marking, 'zone': root.zone,
@@ -161,7 +178,10 @@ def build(net, *, horizon, max_depth, max_states, L, completion_markings,
     else:
         if previous.resume_binding != binding:
             raise ValueError('TCSCG checkpoint has different model or observation bounds')
-        old_depth, old_states = previous.resume_budget
+        old_depth, old_states, *old_caps = previous.resume_budget
+        for requested, old in zip((max_history_expansions, max_successor_attempts), old_caps):
+            if requested is not None and (old is None or requested < old):
+                raise ValueError('TCSCG resume budgets cannot decrease')
         if max_depth < old_depth or max_states < old_states:
             raise ValueError('TCSCG resume budgets cannot decrease')
         if len(previous.cutoffs) != len(previous.cutoff_successors):
@@ -171,7 +191,14 @@ def build(net, *, horizon, max_depth, max_states, L, completion_markings,
         nodes = [{'marking': node.marking, 'zone': node.zone,
                   'histories': set(node.histories), 'complete': node.complete} for node in previous.nodes]
         history_to_node = previous.history_map()
-        queue = deque()
+        queue = deque(previous.pending_histories)
+        expansion_count = previous.expanded_histories
+        enabled_attempts = previous.enabled_attempts
+        timed_successors = previous.timed_successors
+        previous_computations = previous.successor_computations
+        if len({row.history for row in queue}) != len(queue) or any(
+                row.history not in history_to_node for row in queue):
+            raise ValueError('TCSCG pending histories differ from the graph')
         edges = set(previous.edges)
         word_pruned = previous.word_pruned
     index = {(node['marking'], node['zone']): i for i, node in enumerate(nodes)}
@@ -210,14 +237,28 @@ def build(net, *, horizon, max_depth, max_states, L, completion_markings,
                 raise ValueError('TCSCG checkpoint frontier history differs')
             retain(source, transition, nxt)
     while queue:
-        state = queue.popleft()
+        state = queue[0]
         source = history_to_node[state.history]
         if first_completion and nodes[source]['complete']:
+            queue.popleft()
             continue
-        for tr in base.transitions:
-            nxt = successor(base, state, tr.id, horizon)
-            if nxt is None:
+        eligible = enabled(state.marking)
+        if max_history_expansions is not None and expansion_count >= max_history_expansions:
+            pending_reason = 'max_history_expansions'
+            break
+        if max_successor_attempts is not None and enabled_attempts + len(eligible) > max_successor_attempts:
+            pending_reason = 'max_successor_attempts'
+            break
+        queue.popleft()
+        expansion_count += 1
+        enabled_attempts += len(eligible)
+        for tr in eligible:
+            target = timed_target(state.marking, state.zone, tr.id)
+            if target is None:
                 continue
+            timed_successors += 1
+            nxt = replace(target, history=state.history + (tr.id,),
+                          word=state.word + target.word, faulty=state.faulty or target.faulty)
             if len(nxt.word) > L:
                 word_pruned += 1
                 continue
@@ -227,9 +268,12 @@ def build(net, *, horizon, max_depth, max_states, L, completion_markings,
                    for node in nodes)
     completion_nodes = tuple(i for i, node in enumerate(frozen) if node.complete)
     return TCSCG(frozen, tuple(sorted(edges, key=lambda e: (e.source, e.transition, e.target))), 0, completion_nodes, tuple(cutoffs),
-                 word_pruned, not cutoffs,
+                 word_pruned, not cutoffs and not queue,
                  tuple(sorted(history_to_node.items(), key=lambda item: item[1])),
-                 tuple(cutoff_successors), binding, (max_depth, max_states))
+                 tuple(cutoff_successors), binding,
+                 (max_depth, max_states, max_history_expansions, max_successor_attempts),
+                 tuple(queue), pending_reason, expansion_count, enabled_attempts, timed_successors,
+                 previous_computations + timed_target.cache_info().misses)
 
 
 def coverage(tcscg, net, *, horizon, max_depth, max_states, completion_markings, L):
