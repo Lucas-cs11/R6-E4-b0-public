@@ -1,0 +1,28 @@
+name: V23 sensitivity model and task asset binding
+on:
+  push:
+    branches: [v23-sensitivity-assets]
+    paths:
+      - .github/workflows/rmt-v23-sensitivity-assets.yml
+permissions:
+  contents: read
+jobs:
+  generate:
+    if: github.repository == 'Lucas-cs11/R6-E4-b0-public' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Generate and certify frozen sensitivity model bytes
+        run: |
+          python3 -B -m scripts.bind_v23_sensitivity_assets "$RUNNER_TEMP/v23-sensitivity" contracts/hosted_inputs/sensitivity_logical_1620_results.csv
+          tar -czf "$RUNNER_TEMP/v23-sensitivity-assets.tar.gz" -C "$RUNNER_TEMP" v23-sensitivity
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rmt-v23-sensitivity-assets-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/v23-sensitivity-assets.tar.gz
+            ${{ runner.temp }}/v23-sensitivity/receipt.json
+          retention-days: 30

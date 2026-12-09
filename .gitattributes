@@ -1,0 +1,2 @@
+contracts/sensitivity_domain/*.csv -text
+contracts/hosted_inputs/sensitivity_logical_1620_results.csv -text
