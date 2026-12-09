@@ -652,7 +652,7 @@ def _class_graph_verdict(result, document, initial, transitions, faults, complet
                          budget, mechanism, boundary_status, boundary, sc, sync,
                          synchronizer_transitions, states, edges, completion_indices,
                          cutoffs, word_pruned, records, name, checkpoint=None, pending=(), pending_reason=None,
-                         search_started=None):
+                         search_started=None, pending_offsets=None):
     """Shared verdict/evidence pipeline for class-graph explorations.
 
     ``states`` supplies the class count; ``records`` is the list of
@@ -673,6 +673,7 @@ def _class_graph_verdict(result, document, initial, transitions, faults, complet
     frontier.extend({
         'stage': name + '_exploration', 'reason': pending_reason.upper(),
         'pending_history': {'history': state.history, 'marking': dict(state.marking),
+                            'next_eligible_index': (pending_offsets or {}).get(state.history, 0),
                             'word': state.word, 'fault': state.faulty,
                             'zone': {'clocks': state.zone.clocks, 'matrix': state.zone.matrix}},
     } for state in pending)
@@ -1037,6 +1038,9 @@ def _verify_tcscg_primary(result, document, initial, transitions, faults, comple
         'expanded_histories': graph.expanded_histories,
         'pending_histories': len(graph.pending_histories),
         'pending_reason': graph.pending_reason,
+        'fully_expanded_histories': graph.expanded_histories - len(graph.partial_history_offsets),
+        'partially_expanded_histories': len(graph.partial_history_offsets),
+        'deferred_successor_attempts': graph.deferred_successors,
         'net_transitions': len(net.transitions),
         'enabled_attempts': graph.enabled_attempts,
         'disabled_calls_avoided': graph.expanded_histories * len(net.transitions) - graph.enabled_attempts,
@@ -1055,7 +1059,7 @@ def _verify_tcscg_primary(result, document, initial, transitions, faults, comple
                                 [(e.source, e.transition, e.target) for e in graph.edges],
                                 graph.completions, tuple(zip(graph.cutoffs, graph.cutoff_successors, strict=True)),
                                 graph.word_pruned,
-                                records, 'tcscg', checkpoint, graph.pending_histories, graph.pending_reason, search_started)
+                                records, 'tcscg', checkpoint, graph.pending_histories, graph.pending_reason, search_started, dict(graph.partial_history_offsets))
 
 
 def _route_qualification_evidence(document, result):

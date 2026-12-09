@@ -106,6 +106,8 @@ class TCSCG:
     timed_successors: int = 0
     successor_computations: int = 0
     first_completion_seconds: tuple = (None, None)
+    partial_history_offsets: tuple = ()
+    deferred_successors: int = 0
 
     def node_for(self, history):
         for known, index in self.history_index:
@@ -158,9 +160,10 @@ def build(net, *, horizon, max_depth, max_states, L, completion_markings,
     first_completion = ablation != 'no_first_completion'
     dedup = ablation != 'no_dedup'
 
-    if search_order not in ('fifo', 'depth_first', 'progress'):
+    if search_order not in ('fifo', 'depth_first', 'progress', 'lazy_progress'):
         raise ValueError('unknown TCSCG search order')
-    if (search_order == 'progress') != bool(progress_weights):
+    lazy = search_order == 'lazy_progress'
+    if (search_order in ('progress', 'lazy_progress')) != bool(progress_weights):
         raise ValueError('progress ordering requires scoped weights')
     progress_weights = tuple(sorted(tuple(pair) for pair in progress_weights))
     weights = dict(progress_weights)
@@ -190,10 +193,20 @@ def build(net, *, horizon, max_depth, max_states, L, completion_markings,
 
     expansion_count = enabled_attempts = timed_successors = previous_computations = 0
     pending_reason = None
+    offsets = {}
 
     @lru_cache(maxsize=4096)
     def enabled(marking):
-        return tuple(tr for tr in base.transitions if _enabled(marking, tr))
+        eligible = tuple(tr for tr in base.transitions if _enabled(marking, tr))
+        if not lazy:
+            return eligible
+
+        def priority(tr):
+            increment = sum(weights.get(p, 0) * n for p, n in tr.post)
+            increment -= sum(weights.get(p, 0) * n for p, n in tr.pre)
+            return (-increment, tr.id)
+
+        return tuple(sorted(eligible, key=priority))
 
     @lru_cache(maxsize=4096)
     def timed_target(marking, zone, transition_id):
@@ -226,6 +239,13 @@ def build(net, *, horizon, max_depth, max_states, L, completion_markings,
         history_to_node = previous.history_map()
         for state in previous.pending_histories:
             offer(state)
+        offsets = dict(previous.partial_history_offsets)
+        by_history = {row.history:row for row in previous.pending_histories}
+        if (len(offsets) != len(previous.partial_history_offsets)
+                or (offsets and not lazy) or any(
+                    h not in by_history or type(cursor) is not int or not 0 < cursor < len(enabled(by_history[h].marking))
+                    for h, cursor in offsets.items())):
+            raise ValueError('invalid TCSCG successor cursor')
         first_times = list(previous.first_completion_seconds)
         expansion_count = previous.expanded_histories
         enabled_attempts = previous.enabled_attempts
@@ -280,15 +300,26 @@ def build(net, *, horizon, max_depth, max_states, L, completion_markings,
             discard()
             continue
         eligible = enabled(state.marking)
-        if max_history_expansions is not None and expansion_count >= max_history_expansions:
+        cursor = offsets.get(state.history, 0)
+        if not cursor and max_history_expansions is not None and expansion_count >= max_history_expansions:
             pending_reason = 'max_history_expansions'
             break
-        if max_successor_attempts is not None and enabled_attempts + len(eligible) > max_successor_attempts:
+        attempts = min(1, len(eligible)) if lazy else len(eligible)
+        if max_successor_attempts is not None and enabled_attempts + attempts > max_successor_attempts:
             pending_reason = 'max_successor_attempts'
             break
         discard()
-        expansion_count += 1
-        enabled_attempts += len(eligible)
+        if not cursor:
+            expansion_count += 1
+        enabled_attempts += attempts
+        if lazy:
+            following = cursor + attempts
+            if following < len(eligible):
+                offsets[state.history] = following
+                offer(state)
+            else:
+                offsets.pop(state.history, None)
+            eligible = eligible[cursor:following]
         for tr in eligible:
             target = timed_target(state.marking, state.zone, tr.id)
             if target is None:
@@ -300,6 +331,10 @@ def build(net, *, horizon, max_depth, max_states, L, completion_markings,
                 word_pruned += 1
                 continue
             retain(source, tr.id, nxt)
+    queued = pending()
+    deferred = (sum(len(enabled(state.marking)) - offsets.get(state.history, 0)
+                    for state in queued if not (first_completion and nodes[history_to_node[state.history]]['complete']))
+                if lazy else 0)
     frozen = tuple(Node(node['marking'], node['zone'],
                         tuple(sorted(node['histories'])), node['complete'])
                    for node in nodes)
@@ -309,8 +344,9 @@ def build(net, *, horizon, max_depth, max_states, L, completion_markings,
                  tuple(sorted(history_to_node.items(), key=lambda item: item[1])),
                  tuple(cutoff_successors), binding,
                  (max_depth, max_states, max_history_expansions, max_successor_attempts),
-                 pending(), pending_reason, expansion_count, enabled_attempts, timed_successors,
-                 previous_computations + timed_target.cache_info().misses, tuple(first_times))
+                 queued, pending_reason, expansion_count, enabled_attempts, timed_successors,
+                 previous_computations + timed_target.cache_info().misses, tuple(first_times),
+                 tuple(sorted(offsets.items())), deferred)
 
 
 def coverage(tcscg, net, *, horizon, max_depth, max_states, completion_markings, L):
