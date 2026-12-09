@@ -112,19 +112,20 @@ def run_one(unit, lock_fd, deadline, scope=None):
             write(unit/'request.json',request)
             write(unit/'boundary_certificate.json',proof)
 
+        run_options = {'checkpoint':checkpoint, 'record_input':save_input, 'tier':record.get('tier','B0')}
+        if 'experiment_id' in record:
+            run_options['experiment_id'] = record['experiment_id']
         if os.environ.get('RMT_B0_TRACE_TIMEOUT') == '1':
             import faulthandler
 
             with (unit / 'worker_stacks.log').open('wb') as trace:
                 faulthandler.dump_traceback_later(15, repeat=True, file=trace)
                 try:
-                    run = scope.run(task_id, checkpoint=checkpoint, record_input=save_input,
-                                    tier=record.get('tier', 'B0'))
+                    run = scope.run(task_id, **run_options)
                 finally:
                     faulthandler.cancel_dump_traceback_later()
         else:
-            run = scope.run(task_id, checkpoint=checkpoint, record_input=save_input,
-                            tier=record.get('tier', 'B0'))
+            run = scope.run(task_id, **run_options)
         request, result = run['request'], run['result']
         write(unit/'phase_resources.json', run['timings'] | {'scope_index_wall_seconds':0})
     else:
@@ -145,6 +146,22 @@ def run_one(unit, lock_fd, deadline, scope=None):
             'subject_write_wall_seconds': time.monotonic() - serialization_start,
         })
         profile_save(force=True)
+
+    if 'experiment_id' in record:
+        from scripts.audit_b0_verdict import audit_verdict
+
+        verdict = result['math_verdict']
+        start_audit, cpu_audit = time.monotonic(), time.process_time()
+        evidence = (audit_verdict(unit, task_id, qualification_budget=request['budget'],
+                                  experiment_id=record['experiment_id'])
+                    if verdict in (0, 1) else {'verified':False, 'reason':'SUBJECT_UNRESOLVED'})
+        write(unit / 'independent_status.json', evidence | {
+            'candidate_verdict':verdict if evidence['verified'] else 'PERP',
+            'audit_wall_seconds':time.monotonic() - start_audit,
+            'audit_cpu_seconds':time.process_time() - cpu_audit,
+            'certification_completion_wall_seconds':time.monotonic() - start if evidence['verified'] else None,
+            'inside_task_resource_limit':True,
+        })
 
 
 def rss_readings(processes):

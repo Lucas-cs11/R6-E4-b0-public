@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from implementations.logic.certificate import check_zero
-from implementations.logic.rmt_scope import TASK_SHA, V23_ROSTER_SHA
+from implementations.logic.rmt_scope import TASK_SHA, V23_ROSTER_SHA, V24_ROSTER_SHA
 from oracles.independent import verdict1_raw
 from scripts.plan_b0_stage import B0
 
@@ -74,7 +74,7 @@ def _audit_exhaustion(unit, request, result):
             'independent_review_file_sha256': review_file_hash}
 
 
-def audit_verdict(unit, task_id, *, qualification_budget=None):
+def audit_verdict(unit, task_id, *, qualification_budget=None, experiment_id=None):
     """Reconcile the determinate return with the bound independent evidence."""
     try:
         row = json.loads((unit / 'binding.json').read_bytes())
@@ -86,9 +86,13 @@ def audit_verdict(unit, task_id, *, qualification_budget=None):
         request_sha = _canonical(request, ensure_ascii=True)
         verdict = result['math_verdict']
         frozen_budget = qualification_budget is not None
+        roster_sha = V23_ROSTER_SHA if experiment_id is None else V24_ROSTER_SHA
+        expected_tier = ('B0' if not frozen_budget else 'V23_QUALIFICATION' if experiment_id is None
+                         else 'V24_COMPARISON')
         budget_valid = (
             request['budget'] == qualification_budget
-            and proof.get('qualification_roster_sha256') == V23_ROSTER_SHA
+            and proof.get('qualification_roster_sha256') == roster_sha
+            and proof.get('experiment_id') == experiment_id
             and proof.get('budget_sha256') == _canonical(request['budget'], ensure_ascii=True)
             if frozen_budget else all(request['budget'][k] == v for k, v in B0.items())
         )
@@ -98,7 +102,7 @@ def audit_verdict(unit, task_id, *, qualification_budget=None):
                 or proof['model_sha256'] != task['model_sha256']
                 or proof['status'] != 'PROVEN'
                 or proof['method'] != 'RMT_DEFINITION6_INDUCTIVE_V1'
-                or proof['budget_tier'] != ('V23_QUALIFICATION' if frozen_budget else 'B0')
+                or proof['budget_tier'] != expected_tier
                 or proof['roster_sha256'] != TASK_SHA
                 or not budget_valid
                 or proof['request_sha256'] != request_sha

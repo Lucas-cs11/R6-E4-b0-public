@@ -61,7 +61,7 @@ def load(path, *, net, horizon, L, completion_markings, ablation=None, search_or
     return TCSCG(nodes, tuple(Edge(**edge) for edge in g['edges']), g['initial'], tuple(g['completions']),
                  tuple(map(tuple,g['cutoffs'])),g['word_pruned'],g['complete'],
                  tuple((tuple(h),i) for h,i in g['history_index']),frontier,
-                 (net,Fraction(horizon),L,frozenset(marks),ablation,search_order,tuple(sorted(progress_weights))),
+                 (net,Fraction(horizon),L,frozenset(marks),ablation,search_order,tuple(sorted(tuple(pair) for pair in progress_weights))),
                  tuple(g['resume_budget']),
                  states(g['pending_histories']), g['pending_reason'], g['expanded_histories'],
                  g['enabled_attempts'], g['timed_successors'], g['successor_computations'],

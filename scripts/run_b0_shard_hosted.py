@@ -9,7 +9,7 @@ import resource
 import sys
 import time
 
-from implementations.logic.rmt_scope import RMTScope, V23_ROSTER_SHA
+from implementations.logic.rmt_scope import RMTScope, V23_ROSTER_SHA, V24_ROSTER_SHA
 from scripts import run_logic_cost_v10 as runner
 from scripts.audit_b0_verdict import audit_verdict
 from scripts.b0_frozen_shards import verify_roster
@@ -74,6 +74,7 @@ def run(roster_path, lease_path, out, lock):
     profile = os.getenv('B0_PARENT') == 'profile-v20'
     replay = os.getenv('B0_PARENT') == 'replay-v21'
     qualify = os.getenv('B0_PARENT') == 'qualify-v23'
+    compare = os.getenv('B0_PARENT') == 'compare-v24'
     lease = json.loads(lease_path.read_bytes())
     if profile:
         if sha256(raw).hexdigest() != PROFILE_SHA:
@@ -87,6 +88,18 @@ def run(roster_path, lease_path, out, lock):
         if len(ids) != 20 or len(set(ids)) != 20:
             raise ValueError('invalid profiling count')
         deadline = time.time() + PROFILE_WALL_SECONDS
+    elif compare:
+        if (sha256(raw).hexdigest() != V24_ROSTER_SHA
+                or lease.get('roster_sha256') != V24_ROSTER_SHA
+                or lease.get('source_commit') != os.environ['GITHUB_SHA']
+                or lease.get('attempt_kind') != 'V24_APPROVED_COMPARISON'):
+            raise ValueError('authorization does not match the frozen v24 comparison')
+        rows = [{'task':entry['task'], 'group':entry['group'], 'experiment_id':entry['experiment_id']}
+                for entry in json.loads(raw)['calls']]
+        ids = [row['experiment_id'] for row in rows]
+        if len(ids) != 48 or len(set(ids)) != 48:
+            raise ValueError('invalid comparison count')
+        deadline = time.time() + 7200
     elif qualify:
         if (sha256(raw).hexdigest() != V23_ROSTER_SHA
                 or lease.get('roster_sha256') != V23_ROSTER_SHA
@@ -126,11 +139,11 @@ def run(roster_path, lease_path, out, lock):
     def save():
         write(out / 'batch_state.json', {'records': records, 'unexecuted': ids[len(records):],
               'in_flight': in_flight, 'halted': halted, 'total_wall_seconds': time.monotonic() - started,
-              'coordinator_cpu_seconds': time.process_time(), 'formal_units': 0, 'profile_only': profile, 'repair_replay': replay, 'v23_qualification': qualify})
+              'coordinator_cpu_seconds': time.process_time(), 'formal_units': 0, 'profile_only': profile, 'repair_replay': replay, 'v23_qualification': qualify, 'v24_comparison': compare})
 
     save()
     try:
-        if profile or qualify:
+        if profile or qualify or compare:
             os.environ['RMT_B0_PROFILE_PHASES'] = '1'
         else:
             verify_roster(runner.ASSETS, PARENTS, FIRST, rows)
@@ -140,7 +153,9 @@ def run(roster_path, lease_path, out, lock):
         os.environ['RMT_B0_TRACE_TIMEOUT'] = '1'
         if runner.hardware_bytes() < 6 << 30:
             raise ValueError('insufficient runner memory')
-        scope = RMTScope(runner.ASSETS, ids, qualification_roster=raw if qualify else None)
+        scope = RMTScope(runner.ASSETS, [row['task']['task_id'] for row in rows],
+                         qualification_roster=raw if qualify else None,
+                         comparison_roster=raw if compare else None)
         if qualify:
             negative_checks = (
                 ('modified_roster', lambda: RMTScope(runner.ASSETS, ids, qualification_roster=raw + b' ')),
@@ -160,8 +175,17 @@ def run(roster_path, lease_path, out, lock):
                 'state_class_reference_caps': 'request max_depth, max_states, max_configurations and max_pairs',
                 'independent_exhaustion_caps': 'request max_paths as certificate depth, max_states; shared worker limit',
             })
+        if compare:
+            write(out / 'budget_binding.json', {
+                'roster_sha256': V24_ROSTER_SHA,
+                'requests': {ident:scope.budget_for(row['task']['task_id'], experiment_id=ident)
+                             for ident, row in zip(ids, rows)},
+                'external_caps':{'calls':48, 'task_cpu_seconds':60, 'task_wall_seconds':60,
+                                 'batch_cpu_seconds':5400, 'batch_wall_seconds':7200},
+                'hard_cpu_envelope_seconds': UNIT_SECONDS * (len(ids) + 1),
+            })
         write(out / 'identity.json', runner.source_identity() | {
-              'formal_units': 0, 'mode': ('v23 qualification' if qualify else 'v20 profiling only' if profile else
+              'formal_units': 0, 'mode': ('v24 comparison' if compare else 'v23 qualification' if qualify else 'v20 profiling only' if profile else
                        'v21 repair replay' if replay else 'full-domain B0 candidate tranche'),
               'init_wall_seconds': time.monotonic() - started,
               'init_cpu_seconds': time.process_time(), 'wave_sha256': lease['roster_sha256'],
@@ -185,16 +209,21 @@ def run(roster_path, lease_path, out, lock):
             record = monitor(unit, task, lock, scope, deadline)
             if record['status'] == 'RETURNED':
                 result = json.loads((unit / 'subject.json').read_bytes())['result']
-                if result['math_verdict'] in (0, 1):
+                if result['math_verdict'] in (0, 1) and not compare:
                     audit_start, audit_cpu = time.monotonic(), time.process_time()
-                    evidence = audit_verdict(unit, task, qualification_budget=scope.budget_for(task)
-                                             if qualify else None)
+                    task_id = row['task']['task_id']
+                    experiment_id = row.get('experiment_id')
+                    expected_budget = scope.budget_for(task_id, experiment_id=experiment_id) if qualify or compare else None
+                    evidence = audit_verdict(unit, task_id, qualification_budget=expected_budget,
+                                             experiment_id=experiment_id)
                     write(unit / 'independent_status.json', evidence | {
                         'audit_wall_seconds': time.monotonic() - audit_start,
                         'audit_cpu_seconds': time.process_time() - audit_cpu,
                     })
-                    if not evidence['verified'] and not qualify:
+                    if not evidence['verified'] and not (qualify or compare):
                         halted = 'INDEPENDENT_CERTIFICATE_FAILED'
+                if compare and not (unit / 'independent_status.json').is_file():
+                    raise ValueError('comparison worker returned without bounded audit receipt')
                 cross = result.get('cross_engine', {})
                 if {cross.get('tcscg_verdict'), cross.get('state_class_verdict')} == {0, 1}:
                     halted = 'MATHEMATICAL_CONFLICT'

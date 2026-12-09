@@ -162,7 +162,7 @@ def build(net, *, horizon, max_depth, max_states, L, completion_markings,
         raise ValueError('unknown TCSCG search order')
     if (search_order == 'progress') != bool(progress_weights):
         raise ValueError('progress ordering requires scoped weights')
-    progress_weights = tuple(sorted(progress_weights))
+    progress_weights = tuple(sorted(tuple(pair) for pair in progress_weights))
     weights = dict(progress_weights)
     binding = (net, horizon, L, frozenset(marks), ablation, search_order, progress_weights)
     started = monotonic()
