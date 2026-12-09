@@ -1,0 +1,48 @@
+name: v28 bounded normal-side witness search
+on:
+  push:
+    branches: [v28-auxiliary]
+permissions:
+  contents: read
+concurrency:
+  group: v28-bounded-auxiliary-existence
+  cancel-in-progress: false
+jobs:
+  witness:
+    if: github.run_attempt == 1 && github.repository == 'Lucas-cs11/R6-E4-b0-public'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      OMP_NUM_THREADS: 1
+      OPENBLAS_NUM_THREADS: 1
+      MKL_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify frozen evidence and exact feasibility helper
+        run: |
+          echo '449d0e2784a4294818f471e86ce99bf1f5bb59ddb33257d84b816a9dbab61761  runs/v28_auxiliary/cases.json' | sha256sum -c
+          python3 -B - <<'PY'
+          from fractions import Fraction as F
+          from scripts.search_v28_normal import schedule
+          assert schedule(2, [(0,1,F(1,2)),(1,0,-F(1,2))]) == [0,F(1,2)]
+          assert schedule(2, [(0,1,F(1,2)),(1,0,-F(3,4))]) is None
+          PY
+      - name: Search each selected model once
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/v28-auxiliary"
+          mkdir -p "$out"
+          git rev-parse HEAD > "$out/source_commit.txt"
+          for i in 0 1 2 3; do
+            code=0
+            /usr/bin/time -v -o "$out/$i.resources.log" timeout 60s python3 -B -m scripts.search_v28_normal runs/v28_auxiliary/cases.json "$i" "$out/$i" > "$out/$i.stdout.log" 2>&1 || code=$?
+            printf '%s\n' "$code" > "$out/$i.exit_code"
+          done
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rmt-v28-auxiliary-${{ github.run_id }}
+          path: ${{ runner.temp }}/v28-auxiliary
+          retention-days: 30
