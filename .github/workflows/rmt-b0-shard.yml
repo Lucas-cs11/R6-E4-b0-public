@@ -21,7 +21,7 @@ jobs:
   shard:
     if: github.run_attempt == 1 && github.repository == 'Lucas-cs11/R6-E4-b0-public'
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ (inputs.parent == 'qualify-v23' || inputs.parent == 'compare-v24') && 120 || inputs.parent == 'profile-v20' && 45 || 80 }}
+    timeout-minutes: ${{ (inputs.parent == 'qualify-v23' || inputs.parent == 'compare-v24' || inputs.parent == 'lazy-v26') && 120 || inputs.parent == 'profile-v20' && 45 || 80 }}
     env:
       B0_PARENT: ${{ inputs.parent }}
       BUNDLE_TAG: ${{ inputs.bundle_tag }}
@@ -36,7 +36,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          [[ "$B0_PARENT" =~ ^m[0-9]+-[0-9]{3}$ || "$B0_PARENT" == profile-v20 || "$B0_PARENT" == replay-v21 || "$B0_PARENT" == qualify-v23 || "$B0_PARENT" == compare-v24 ]]
+          [[ "$B0_PARENT" =~ ^m[0-9]+-[0-9]{3}$ || "$B0_PARENT" == profile-v20 || "$B0_PARENT" == replay-v21 || "$B0_PARENT" == qualify-v23 || "$B0_PARENT" == compare-v24 || "$B0_PARENT" == lazy-v26 ]]
           [[ "$BUNDLE_TAG" =~ ^b0-input-[0-9a-f]{32}$ && "$BUNDLE_SHA" =~ ^[0-9a-f]{64}$ ]]
           mkdir -p "$RUNNER_TEMP/b0-evidence"
           bundle="$RUNNER_TEMP/b0-input.zip"
@@ -67,6 +67,11 @@ jobs:
           set -o pipefail
           python3 -B -m scripts.check_v24_search_policy | tee "$RUNNER_TEMP/b0-evidence/policy_check.log"
         shell: bash
+      - name: Check lazy cursor and complete coverage
+        if: inputs.parent == 'lazy-v26'
+        run: |
+          set -o pipefail
+          python3 -B -m scripts.check_v26_lazy | tee "$RUNNER_TEMP/b0-evidence/lazy_check.log"
       - name: Run leased candidate tasks
         run: |
           set -o pipefail

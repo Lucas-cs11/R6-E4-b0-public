@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from implementations.logic.certificate import check_zero
-from implementations.logic.rmt_scope import TASK_SHA, V23_ROSTER_SHA, V24_ROSTER_SHA
+from implementations.logic.rmt_scope import TASK_SHA, V23_ROSTER_SHA, V24_ROSTER_SHA, V26_ROSTER_SHA
 from oracles.independent import verdict1_raw
 from scripts.plan_b0_stage import B0
 
@@ -86,9 +86,10 @@ def audit_verdict(unit, task_id, *, qualification_budget=None, experiment_id=Non
         request_sha = _canonical(request, ensure_ascii=True)
         verdict = result['math_verdict']
         frozen_budget = qualification_budget is not None
-        roster_sha = V23_ROSTER_SHA if experiment_id is None else V24_ROSTER_SHA
+        lazy = (qualification_budget or {}).get('candidate_search_order') == 'lazy_progress'
+        roster_sha = V23_ROSTER_SHA if experiment_id is None else V26_ROSTER_SHA if lazy else V24_ROSTER_SHA
         expected_tier = ('B0' if not frozen_budget else 'V23_QUALIFICATION' if experiment_id is None
-                         else 'V24_COMPARISON')
+                         else 'V26_LAZY' if lazy else 'V24_COMPARISON')
         budget_valid = (
             request['budget'] == qualification_budget
             and proof.get('qualification_roster_sha256') == roster_sha

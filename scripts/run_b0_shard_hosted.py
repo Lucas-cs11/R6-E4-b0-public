@@ -9,7 +9,7 @@ import resource
 import sys
 import time
 
-from implementations.logic.rmt_scope import RMTScope, V23_ROSTER_SHA, V24_ROSTER_SHA
+from implementations.logic.rmt_scope import RMTScope, V23_ROSTER_SHA, V24_ROSTER_SHA, V26_ROSTER_SHA
 from scripts import run_logic_cost_v10 as runner
 from scripts.audit_b0_verdict import audit_verdict
 from scripts.b0_frozen_shards import verify_roster
@@ -74,7 +74,11 @@ def run(roster_path, lease_path, out, lock):
     profile = os.getenv('B0_PARENT') == 'profile-v20'
     replay = os.getenv('B0_PARENT') == 'replay-v21'
     qualify = os.getenv('B0_PARENT') == 'qualify-v23'
-    compare = os.getenv('B0_PARENT') == 'compare-v24'
+    lazy = os.getenv('B0_PARENT') == 'lazy-v26'
+    compare = os.getenv('B0_PARENT') == 'compare-v24' or lazy
+    comparison_sha = V26_ROSTER_SHA if lazy else V24_ROSTER_SHA
+    comparison_calls = 24 if lazy else 48
+    comparison_cpu = 3600 if lazy else 5400
     lease = json.loads(lease_path.read_bytes())
     if profile:
         if sha256(raw).hexdigest() != PROFILE_SHA:
@@ -89,15 +93,15 @@ def run(roster_path, lease_path, out, lock):
             raise ValueError('invalid profiling count')
         deadline = time.time() + PROFILE_WALL_SECONDS
     elif compare:
-        if (sha256(raw).hexdigest() != V24_ROSTER_SHA
-                or lease.get('roster_sha256') != V24_ROSTER_SHA
+        if (sha256(raw).hexdigest() != comparison_sha
+                or lease.get('roster_sha256') != comparison_sha
                 or lease.get('source_commit') != os.environ['GITHUB_SHA']
-                or lease.get('attempt_kind') != 'V24_APPROVED_COMPARISON'):
+                or lease.get('attempt_kind') != ('V26_APPROVED_LAZY' if lazy else 'V24_APPROVED_COMPARISON')):
             raise ValueError('authorization does not match the frozen v24 comparison')
         rows = [{'task':entry['task'], 'group':entry['group'], 'experiment_id':entry['experiment_id']}
                 for entry in json.loads(raw)['calls']]
         ids = [row['experiment_id'] for row in rows]
-        if len(ids) != 48 or len(set(ids)) != 48:
+        if len(ids) != comparison_calls or len(set(ids)) != comparison_calls:
             raise ValueError('invalid comparison count')
         deadline = time.time() + 7200
     elif qualify:
@@ -139,7 +143,7 @@ def run(roster_path, lease_path, out, lock):
     def save():
         write(out / 'batch_state.json', {'records': records, 'unexecuted': ids[len(records):],
               'in_flight': in_flight, 'halted': halted, 'total_wall_seconds': time.monotonic() - started,
-              'coordinator_cpu_seconds': time.process_time(), 'formal_units': 0, 'profile_only': profile, 'repair_replay': replay, 'v23_qualification': qualify, 'v24_comparison': compare})
+              'coordinator_cpu_seconds': time.process_time(), 'formal_units': 0, 'profile_only': profile, 'repair_replay': replay, 'v23_qualification': qualify, 'v24_comparison': compare and not lazy, 'v26_lazy': lazy})
 
     save()
     try:
@@ -177,15 +181,15 @@ def run(roster_path, lease_path, out, lock):
             })
         if compare:
             write(out / 'budget_binding.json', {
-                'roster_sha256': V24_ROSTER_SHA,
+                'roster_sha256': comparison_sha,
                 'requests': {ident:scope.budget_for(row['task']['task_id'], experiment_id=ident)
                              for ident, row in zip(ids, rows)},
-                'external_caps':{'calls':48, 'task_cpu_seconds':60, 'task_wall_seconds':60,
-                                 'batch_cpu_seconds':5400, 'batch_wall_seconds':7200},
+                'external_caps':{'calls':comparison_calls, 'task_cpu_seconds':60, 'task_wall_seconds':60,
+                                 'batch_cpu_seconds':comparison_cpu, 'batch_wall_seconds':7200},
                 'hard_cpu_envelope_seconds': UNIT_SECONDS * (len(ids) + 1),
             })
         write(out / 'identity.json', runner.source_identity() | {
-              'formal_units': 0, 'mode': ('v24 comparison' if compare else 'v23 qualification' if qualify else 'v20 profiling only' if profile else
+              'formal_units': 0, 'mode': ('v26 lazy search' if lazy else 'v24 comparison' if compare else 'v23 qualification' if qualify else 'v20 profiling only' if profile else
                        'v21 repair replay' if replay else 'full-domain B0 candidate tranche'),
               'init_wall_seconds': time.monotonic() - started,
               'init_cpu_seconds': time.process_time(), 'wave_sha256': lease['roster_sha256'],

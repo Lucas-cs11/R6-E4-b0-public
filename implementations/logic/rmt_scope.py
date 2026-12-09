@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 INDEX_SHA = '03b88b7704a0930aeeec7490f6880c34546d0a3818f3392ca5cdfb7cee426029'
 TASK_SHA = '4e7a706c4a2eb91c9932951011b155e60f46f89793345b7e412d18910a6f58a5'
 METHODS = ('S1E1','S1E0','S0E1','S0E0')
+V26_ROSTER_SHA = '5da81d7cc4d128441bcd0cb8b049499b3d399f9da882a0738b10ecd2cf7124eb'
 V24_ROSTER_SHA = '4873428c476fd389fd10c1e46f758e23bad6fb078e29f4d20af82d048b52f84b'
 V23_ROSTER_SHA = 'a83eeda3d0bf0c0692144be68f3360a24ab0d5e6f05dbbfa12644892547e74d5'
 
@@ -56,8 +57,9 @@ class RMTScope:
     def __init__(self, assets, task_ids, *, qualification_roster=None, comparison_roster=None):
         if qualification_roster is not None and sha(qualification_roster) != V23_ROSTER_SHA:
             raise ValueError('unapproved qualification roster')
+        comparison_sha = sha(comparison_roster) if comparison_roster is not None else None
         if comparison_roster is not None and (
-                qualification_roster is not None or sha(comparison_roster) != V24_ROSTER_SHA):
+                qualification_roster is not None or comparison_sha not in (V24_ROSTER_SHA, V26_ROSTER_SHA)):
             raise ValueError('comparison roster must match the frozen profile')
         self.assets = assets
         ids = set(task_ids)
@@ -67,6 +69,7 @@ class RMTScope:
         self.receipts = {}
         self.qualification = None
         self.comparison = None
+        self.comparison_sha = comparison_sha
         if qualification_roster is not None:
             qualified = {}
             for entry in json.loads(qualification_roster)['configurations']:
@@ -88,7 +91,8 @@ class RMTScope:
                         or row['reference_policy'] != 'evidence_only'):
                     raise ValueError('comparison case differs from its frozen task')
                 comparisons[ident] = MappingProxyType(row)
-            if len(comparisons) != 48 or {r['task_id'] for r in comparisons.values()} != ids:
+            expected_count = 24 if comparison_sha == V26_ROSTER_SHA else 48
+            if len(comparisons) != expected_count or {r['task_id'] for r in comparisons.values()} != ids:
                 raise ValueError('comparison must bind the entire frozen scope')
             self.comparison = MappingProxyType(comparisons)
 
@@ -153,13 +157,13 @@ class RMTScope:
                     or budget['max_depth'] != upper or budget['max_states'] != max(150, upper + 1)
                     or any(request['budget'].get(k) != v for k, v in approved.items())):
                 raise ValueError('actual request differs from certified qualification budget')
-            proof.update(budget_tier='V23_QUALIFICATION' if comparison is None else 'V24_COMPARISON',
-                         qualification_roster_sha256=V23_ROSTER_SHA if comparison is None else V24_ROSTER_SHA,
+            proof.update(budget_tier='V23_QUALIFICATION' if comparison is None else ('V26_LAZY' if self.comparison_sha == V26_ROSTER_SHA else 'V24_COMPARISON'),
+                         qualification_roster_sha256=V23_ROSTER_SHA if comparison is None else self.comparison_sha,
                          minimum_firings=lower, maximum_completion_firings=upper,
                          budget_sha256=sha(json.dumps(budget,sort_keys=True,separators=(',',':')).encode()))
         if comparison is not None:
             order = comparison['search_strategy']
-            weights = sorted(potential(model['places'])[0].items()) if order == 'progress' else ()
+            weights = sorted(potential(model['places'])[0].items()) if order in ('progress','lazy_progress') else ()
             proof.update(qualification_search_order=order,
                          qualification_progress_weights=[list(pair) for pair in weights],
                          qualification_reference_policy=comparison['reference_policy'],
