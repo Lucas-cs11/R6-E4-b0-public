@@ -38,7 +38,7 @@ from dataclasses import dataclass, replace
 from functools import lru_cache
 from fractions import Fraction
 
-from .state_classes import Net, Transition, Zone, _enabled, explore, initial_class, successor
+from .state_classes import Net, StateClass, Transition, Zone, _enabled, explore, initial_class, successor
 
 ABLATIONS = ('no_clock_constraints', 'no_invariants',
              'no_first_completion', 'no_dedup')
