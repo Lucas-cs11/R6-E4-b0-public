@@ -16,6 +16,11 @@ on:
         description: 'sha256 of the bundle tarball'
         required: true
         type: string
+      bundle_name:
+        description: 'release asset filename (default awave_replay_bundle.tar.gz)'
+        required: false
+        type: string
+        default: 'awave_replay_bundle.tar.gz'
 permissions:
   actions: read
   contents: read
@@ -31,6 +36,7 @@ jobs:
       REPLAY_PARENT: ${{ inputs.parent }}
       BUNDLE_TAG: ${{ inputs.bundle_tag }}
       BUNDLE_SHA: ${{ inputs.bundle_sha256 }}
+      BUNDLE_NAME: ${{ inputs.bundle_name || 'awave_replay_bundle.tar.gz' }}
     steps:
       - name: Fetch and verify replay bundle
         env:
@@ -41,7 +47,7 @@ jobs:
           [[ "$BUNDLE_SHA" =~ ^[0-9a-f]{64}$ ]]
           mkdir -p "$RUNNER_TEMP/awave-replay"
           bundle="$RUNNER_TEMP/awave_replay_bundle.tar.gz"
-          gh release download "$BUNDLE_TAG" --repo "$GITHUB_REPOSITORY" --pattern awave_replay_bundle.tar.gz --output "$bundle"
+          gh release download "$BUNDLE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$BUNDLE_NAME" --output "$bundle"
           printf '%s  %s\n' "$BUNDLE_SHA" "$bundle" | sha256sum -c -
           mkdir -p payload
           tar -xzf "$bundle" -C payload
