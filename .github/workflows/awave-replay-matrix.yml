@@ -1,0 +1,107 @@
+name: A-wave cross-platform replay (Phase C matrix)
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_tag:
+        description: 'release tag carrying the replay bundle'
+        required: true
+        type: string
+        default: 'awave-phasec-v1'
+      bundle_sha256:
+        description: 'sha256 of the bundle tarball'
+        required: true
+        type: string
+      bundle_name:
+        description: 'release asset filename'
+        required: false
+        type: string
+        default: 'awave_phasec_m8m10.tar.gz'
+      parents:
+        description: 'comma-separated parent shards (one job per parent)'
+        required: true
+        type: string
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: awave-phasec-matrix-${{ inputs.bundle_tag }}
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+      count: ${{ steps.set.outputs.count }}
+    steps:
+      - id: set
+        env:
+          PARENTS: ${{ inputs.parents }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, re
+          raw = os.environ["PARENTS"].replace("\n", ",").replace(" ", "")
+          parents = [p for p in raw.split(",") if p]
+          bad = [p for p in parents if not re.fullmatch(r"m[0-9]+-[0-9]{3}", p)]
+          if not parents or bad:
+              raise SystemExit(f"invalid parents: empty={not parents} bad={bad[:5]}")
+          if len(parents) != len(set(parents)):
+              raise SystemExit("duplicate parents in input")
+          if len(parents) > 200:
+              raise SystemExit(f"too many parents: {len(parents)} (max 200)")
+          print(f"matrix={json.dumps(parents)}")
+          print(f"count={len(parents)}")
+          PY
+  replay:
+    needs: prepare
+    if: github.run_attempt == 1 && github.repository == 'Lucas-cs11/R6-E4-b0-public'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        parent: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    env:
+      REPLAY_PARENT: ${{ matrix.parent }}
+      BUNDLE_TAG: ${{ inputs.bundle_tag }}
+      BUNDLE_SHA: ${{ inputs.bundle_sha256 }}
+      BUNDLE_NAME: ${{ inputs.bundle_name || 'awave_phasec_m8m10.tar.gz' }}
+    steps:
+      - name: Fetch and verify replay bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$REPLAY_PARENT" =~ ^m[0-9]+-[0-9]{3}$ ]]
+          [[ "$BUNDLE_SHA" =~ ^[0-9a-f]{64}$ ]]
+          mkdir -p "$RUNNER_TEMP/awave-replay"
+          bundle="$RUNNER_TEMP/awave_replay_bundle.tar.gz"
+          gh release download "$BUNDLE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$BUNDLE_NAME" --output "$bundle"
+          printf '%s  %s\n' "$BUNDLE_SHA" "$bundle" | sha256sum -c -
+          mkdir -p payload
+          tar -xzf "$bundle" -C payload
+          test -f payload/scripts/run_local_production.py
+          test -f "payload/runs/a_domain_rolling_20261212/$REPLAY_PARENT/roster.json"
+          test -f "payload/runs/a_domain_rolling_20261212/$REPLAY_PARENT/lease.json"
+      - name: Run awave replay (one parent, same-profile fresh run)
+        env:
+          PYTHONHASHSEED: '0'
+        run: |
+          set -o pipefail
+          cd payload
+          python3 -B scripts/run_local_production.py awave \
+            --package runs/a_domain_rolling_20261212 \
+            --parents "$REPLAY_PARENT" \
+            --workers 4 2>&1 | tee "$RUNNER_TEMP/awave-replay/job.log"
+      - name: Preserve verdict evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: awave-phasec-${{ matrix.parent }}-${{ github.run_id }}
+          path: |
+            payload/runs/awave_production_local/${{ matrix.parent }}/
+            ${{ runner.temp }}/awave-replay/
+          retention-days: 14
+          if-no-files-found: warn
