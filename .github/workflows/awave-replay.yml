@@ -1,0 +1,68 @@
+name: A-wave cross-platform replay (Phase A)
+on:
+  workflow_dispatch:
+    inputs:
+      parent:
+        description: 'parent shard to replay (frozen roster required)'
+        required: true
+        type: string
+        default: 'm2-008'
+      bundle_tag:
+        description: 'release tag carrying awave_replay_bundle.tar.gz'
+        required: true
+        type: string
+        default: 'awave-replay-v1'
+      bundle_sha256:
+        description: 'sha256 of the bundle tarball'
+        required: true
+        type: string
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: awave-replay-${{ inputs.parent }}
+  cancel-in-progress: false
+jobs:
+  replay:
+    if: github.run_attempt == 1 && github.repository == 'Lucas-cs11/R6-E4-b0-public'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      REPLAY_PARENT: ${{ inputs.parent }}
+      BUNDLE_TAG: ${{ inputs.bundle_tag }}
+      BUNDLE_SHA: ${{ inputs.bundle_sha256 }}
+    steps:
+      - name: Fetch and verify replay bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$REPLAY_PARENT" =~ ^m[0-9]+-[0-9]{3}$ ]]
+          [[ "$BUNDLE_SHA" =~ ^[0-9a-f]{64}$ ]]
+          mkdir -p "$RUNNER_TEMP/awave-replay"
+          bundle="$RUNNER_TEMP/awave_replay_bundle.tar.gz"
+          gh release download "$BUNDLE_TAG" --repo "$GITHUB_REPOSITORY" --pattern awave_replay_bundle.tar.gz --output "$bundle"
+          printf '%s  %s\n' "$BUNDLE_SHA" "$bundle" | sha256sum -c -
+          mkdir -p payload
+          tar -xzf "$bundle" -C payload
+          test -f payload/scripts/run_local_production.py
+          test -f "payload/runs/a_domain_rolling_20261212/$REPLAY_PARENT/roster.json"
+      - name: Run awave replay (one parent, same-profile fresh run)
+        env:
+          PYTHONHASHSEED: '0'
+        run: |
+          set -o pipefail
+          cd payload
+          python3 -B scripts/run_local_production.py awave \
+            --package runs/a_domain_rolling_20261212 \
+            --parents "$REPLAY_PARENT" \
+            --workers 4 2>&1 | tee "$RUNNER_TEMP/awave-replay/job.log"
+      - name: Preserve verdict evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: awave-replay-${{ inputs.parent }}-${{ github.run_id }}
+          path: |
+            payload/runs/awave_production_local/${{ inputs.parent }}/
+            ${{ runner.temp }}/awave-replay/
+          retention-days: 30
