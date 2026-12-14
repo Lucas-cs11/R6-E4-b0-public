@@ -8,14 +8,20 @@ on:
         type: string
         default: 'awave-phasec-v1'
       bundle_sha256:
-        description: 'sha256 of the bundle tarball'
-        required: true
+        description: 'sha256 of the bundle tarball (single-bundle mode; ignored in per-parent mode)'
+        required: false
         type: string
+        default: ''
       bundle_name:
-        description: 'release asset filename'
+        description: 'release asset filename (single-bundle mode)'
         required: false
         type: string
         default: 'awave_phasec_m8m10.tar.gz'
+      bundle_mode:
+        description: 'single = one shared bundle; per-parent = awave_<parent>.tar.gz + sha256 sidecar'
+        required: false
+        type: string
+        default: 'per-parent'
       parents:
         description: 'comma-separated parent shards (one job per parent)'
         required: true
@@ -68,6 +74,7 @@ jobs:
       BUNDLE_TAG: ${{ inputs.bundle_tag }}
       BUNDLE_SHA: ${{ inputs.bundle_sha256 }}
       BUNDLE_NAME: ${{ inputs.bundle_name || 'awave_phasec_m8m10.tar.gz' }}
+      BUNDLE_MODE: ${{ inputs.bundle_mode || 'per-parent' }}
     steps:
       - name: Fetch and verify replay bundle
         env:
@@ -75,11 +82,18 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$REPLAY_PARENT" =~ ^m[0-9]+-[0-9]{3}$ ]]
-          [[ "$BUNDLE_SHA" =~ ^[0-9a-f]{64}$ ]]
           mkdir -p "$RUNNER_TEMP/awave-replay"
           bundle="$RUNNER_TEMP/awave_replay_bundle.tar.gz"
-          gh release download "$BUNDLE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$BUNDLE_NAME" --output "$bundle"
-          printf '%s  %s\n' "$BUNDLE_SHA" "$bundle" | sha256sum -c -
+          if [[ "$BUNDLE_MODE" == "per-parent" ]]; then
+            name="awave_${REPLAY_PARENT}.tar.gz"
+            gh release download "$BUNDLE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$name" --output "$bundle"
+            gh release download "$BUNDLE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "${name}.sha256" --output "$RUNNER_TEMP/bundle.sha256"
+            printf '%s  %s\n' "$(tr -d '[:space:]' < "$RUNNER_TEMP/bundle.sha256")" "$bundle" | sha256sum -c -
+          else
+            [[ "$BUNDLE_SHA" =~ ^[0-9a-f]{64}$ ]]
+            gh release download "$BUNDLE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$BUNDLE_NAME" --output "$bundle"
+            printf '%s  %s\n' "$BUNDLE_SHA" "$bundle" | sha256sum -c -
+          fi
           mkdir -p payload
           tar -xzf "$bundle" -C payload
           test -f payload/scripts/run_local_production.py
