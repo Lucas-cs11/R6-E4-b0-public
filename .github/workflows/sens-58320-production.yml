@@ -1,0 +1,82 @@
+name: sens-58320-production
+on:
+  workflow_dispatch:
+    inputs:
+      shard_total:
+        description: 'total shards'
+        required: true
+        default: '256'
+      wave:
+        description: 'wave number (0-based)'
+        required: true
+        default: '0'
+permissions:
+  contents: read
+jobs:
+  prepare:
+    if: github.run_attempt == 1 && (github.repository == 'Lucas-cs11/R6-E4-experiments' || github.repository == 'Lucas-cs11/R6-E4-b0-public')
+    runs-on: ubuntu-latest
+    outputs:
+      indices: ${{ steps.gen.outputs.indices }}
+    steps:
+      - id: gen
+        run: |
+          python3 -c "
+          import json, os
+          n = int(os.environ.get('TOTAL', '256'))
+          indices = json.dumps(list(range(n)))
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f'indices={indices}\n')
+          print(f'generated {n} shard indices')
+          "
+        env:
+          TOTAL: ${{ inputs.shard_total }}
+  shard:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 256
+      matrix:
+        shard_index: ${{ fromJSON(needs.prepare.outputs.indices) }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38
+        with:
+          python-version: '3.11'
+      - name: Preflight identities
+        env:
+          SHARD_INDEX: ${{ matrix.shard_index }}
+          SHARD_COUNT: ${{ inputs.shard_total }}
+          WAVE: ${{ inputs.wave }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, pathlib, sys
+          tar = pathlib.Path('contracts/m0_binding/sensitivity/v23-sensitivity-assets.tar.gz')
+          expect = '6ad42ffada0e79842856022dd451193411aa692ee5c5f563cecdf72bf9c5766f'
+          if not tar.is_file():
+              sys.exit('assets tar missing')
+          actual = hashlib.sha256(tar.read_bytes()).hexdigest()
+          if actual != expect:
+              sys.exit(f'assets tar digest differs: {actual}')
+          idx, cnt = int(os.environ['SHARD_INDEX']), int(os.environ['SHARD_COUNT'])
+          if not (0 <= idx < cnt):
+              sys.exit(f'invalid shard index {idx}/{cnt}')
+          print(f'preflight ok shard {idx}/{cnt} wave {os.environ["WAVE"]} assets {actual[:16]}')
+          PY
+      - name: Execute sensitivity shard
+        env:
+          SENS58320_SHARD_INDEX: ${{ matrix.shard_index }}
+          SENS58320_SHARD_COUNT: ${{ inputs.shard_total }}
+          SENS58320_ASSETS_TAR: contracts/m0_binding/sensitivity/v23-sensitivity-assets.tar.gz
+          SENS58320_OUT_DIR: runs/sens58320_production/shard_${{ matrix.shard_index }}
+        run: python3 -B scripts/run_sens58320_hosted.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: r6-e4-sens58320-${{ github.run_id }}-w${{ inputs.wave }}-${{ matrix.shard_index }}
+          path: runs/sens58320_production/shard_${{ matrix.shard_index }}
+          retention-days: 30
