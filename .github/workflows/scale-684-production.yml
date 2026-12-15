@@ -1,0 +1,85 @@
+name: scale-684-production
+on:
+  workflow_dispatch:
+    inputs:
+      shard_index:
+        description: deterministic shard index (0-based)
+        required: true
+        type: string
+      shard_count:
+        description: total shards for the 684-call batch
+        required: true
+        type: string
+      batch_deadline:
+        description: ISO-8601 shared batch deadline (whole batch, not per shard)
+        required: false
+        type: string
+        default: ''
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: scale-684-${{ github.run_id }}-${{ inputs.shard_index }}
+  cancel-in-progress: false
+jobs:
+  shard:
+    if: github.run_attempt == 1 && (github.repository == 'Lucas-cs11/R6-E4-experiments' || github.repository == 'Lucas-cs11/R6-E4-b0-public')
+    runs-on: ubuntu-latest
+    # 114 calls x 90s hard hat = 171 min worst case + setup/upload.
+    # Previous 180 min was too tight and left Execute shard in_progress on cancel.
+    timeout-minutes: 360
+    env:
+      SCALE684_SHARD_INDEX: ${{ inputs.shard_index }}
+      SCALE684_SHARD_COUNT: ${{ inputs.shard_count }}
+      SCALE684_BATCH_DEADLINE: ${{ inputs.batch_deadline }}
+      SCALE684_OUT_DIR: ${{ github.workspace }}/runs/scale684_production/shard_${{ inputs.shard_index }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38
+        with:
+          python-version: '3.11'
+      - name: Preflight identities
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, os, re, sys
+          from pathlib import Path
+          idx = os.environ['SCALE684_SHARD_INDEX']
+          cnt = os.environ['SCALE684_SHARD_COUNT']
+          if not re.fullmatch(r'[0-9]+', idx) or not re.fullmatch(r'[0-9]+', cnt):
+              raise SystemExit('shard_index/count must be nonnegative integers')
+          idx, cnt = int(idx), int(cnt)
+          if cnt < 1 or not (0 <= idx < cnt):
+              raise SystemExit('shard index out of range')
+          root = Path('.')
+          expect = {
+              'contracts/scale_five_families/configs_180.csv':
+                  'c77d8e408a9f8b8515782737852b1482ecebc0fc0c87d7bb8e3c8682b9f5e908',
+              'contracts/scale_five_families/calls_684.csv':
+                  'f828df5e97572dccf84c820f133f4e59882932538a6c78a38010b5adfedb27ac',
+              'runs/scale_logic_47663701393/platform_artifact.zip':
+                  '5b1f1e03efd2ff3d8ac8694fac87cabd58c52665251fc37a58d92dcaa806017a',
+              'runs/scale_probability_47663824221/platform_artifact.zip':
+                  '7e98d8364378f8a9d049d1212cc6b85685febb64b7448ab0e9dfe57562f5e624',
+              'runs/v36_r01/R05_SCALE684_INDEPENDENT_TECHNICAL_REVIEW_v36.md':
+                  '588c29e4b0fe424cd681f881f886b8a29bcfa354b4d037e052490f669de5162f',
+          }
+          for rel, want in expect.items():
+              got = hashlib.sha256((root/rel).read_bytes()).hexdigest()
+              if got != want:
+                  raise SystemExit(f'digest mismatch {rel}: {got}')
+          print('preflight ok', idx, cnt)
+          PY
+      - name: Execute shard
+        run: python3 -B -m scripts.run_scale_684_hosted
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r6-e4-scale684-${{ github.run_id }}-${{ inputs.shard_index }}
+          path: ${{ env.SCALE684_OUT_DIR }}
+          if-no-files-found: error
+          retention-days: 30
