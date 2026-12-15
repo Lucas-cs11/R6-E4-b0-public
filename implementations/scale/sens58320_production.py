@@ -29,6 +29,7 @@ from scripts.check_generated_logic_v7 import make_request  # noqa: E402
 from implementations.logic.engine import verify  # noqa: E402
 
 DOMAIN_ID = 'E4_SENS_LH_58320'
+SCHEMA_V2 = 'E4_SENS58320_PRODUCTION_RECEIPT_V2'
 SCHEMA = SCHEMA_V2
 ASSETS_SHA256 = '6ad42ffada0e79842856022dd451193411aa692ee5c5f563cecdf72bf9c5766f'
 BUDGET_BASE = {
@@ -42,7 +43,6 @@ BUDGET_BASE = {
 CALL_WALL_SECONDS = float(os.environ.get('SENS58320_CALL_WALL', '90.0'))
 CALL_CPU_SECONDS = float(os.environ.get('SENS58320_CALL_CPU', '90.0'))
 EXPECTED_ROWS = 58320
-SCHEMA_V2 = 'E4_SENS58320_PRODUCTION_RECEIPT_V2'
 
 
 def stable_evidence_key(task_id: str) -> str:
