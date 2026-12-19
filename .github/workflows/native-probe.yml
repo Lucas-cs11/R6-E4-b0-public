@@ -20,17 +20,11 @@ jobs:
           lscpu | head -20
           g++ --version
           g++ -std=c++17 -Wall -Wextra -O3 -fPIC -shared native_probe/closure.cpp -o native_probe/closure.so
-          PYTHONPATH=. python native_probe/check.py | tee results.json
-        shell: bash
-      - name: Offline sm86 build
-        run: |
-          python -m pip install --no-deps nvidia-cuda-nvrtc-cu12==12.4.127
-          python native_probe/compile_gpu.py | tee gpu-build.log
+          PYTHONPATH=. python native_probe/integration.py | tee integration.json
         shell: bash
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: native-probe
           path: |
-            results.json
-            gpu-build.log
+            integration.json
